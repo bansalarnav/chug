@@ -35,7 +35,7 @@ RUN dnf -y install dnf-plugins-core epel-release \
     && dnf clean all
 
 # Locate LLVM 21 bin/lib dirs (EPEL places llvm21 under /usr/lib64/llvm21) and expose symlinks.
-RUN LLVM21_BIN="$(dirname "$(command -v llc-21 || find /usr -name 'llc*' -path '*llvm21*' -type f 2>/dev/null | head -n1)")" \
+RUN LLVM21_BIN="$(dirname "$(readlink -f "$(command -v llc-21 || find /usr -name 'llc*' -path '*llvm21*' -type f 2>/dev/null | head -n1)")")" \
     && LLVM21_LIB="$(dirname "$(find /usr -name 'libclang.so*' -path '*llvm21*' 2>/dev/null | head -n1)")" \
     && ln -sfn "$LLVM21_BIN" /opt/llvm21-bin \
     && ln -sfn "$LLVM21_LIB" /opt/llvm21-lib
@@ -44,6 +44,7 @@ ENV CUDA_HOME=/usr/local/cuda \
     CUDA_PATH=/usr/local/cuda \
     CUDA_TOOLKIT_PATH=/usr/local/cuda \
     CUDA_OXIDE_LLC=/opt/llvm21-bin/llc \
+    CUDA_OXIDE_OPT=/opt/llvm21-bin/opt \
     LIBCLANG_PATH=/opt/llvm21-lib \
     LLVM_CONFIG_PATH=/opt/llvm21-bin/llvm-config \
     RUSTUP_HOME=/opt/rustup \

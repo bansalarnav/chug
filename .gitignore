@@ -3,6 +3,7 @@
 /.env.bly
 **/*.bc
 **/*.cubin
+**/*.ll
 **/*.ltoir
 **/*.nvvm
 **/*.ptx
