@@ -7,3 +7,4 @@
 **/*.ltoir
 **/*.nvvm
 **/*.ptx
+.cargo/cuda-toolkit/
