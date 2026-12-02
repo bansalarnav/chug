@@ -1,19 +1,19 @@
-//! Standalone causal GQA attention kernel.
-
 use cuda_device::cuda_module;
 
 #[cuda_module]
+#[allow(clippy::too_many_arguments)]
 pub mod gpu {
     use cuda_device::kernel;
 
-    /// Causal grouped-query attention over BF16 Q and KV cache tensors.
+    use crate::dtype::FloatElem;
+
     #[kernel]
-    #[allow(unused_variables, clippy::too_many_arguments)]
-    pub fn gqa_attention_bf16(
-        q: *const u16,
-        k_cache: *const u16,
-        v_cache: *const u16,
-        out: *mut u16,
+    #[allow(unused_variables)]
+    pub fn gqa_attention<T: FloatElem>(
+        q: *const T,
+        k_cache: *const T,
+        v_cache: *const T,
+        out: *mut T,
         n_q_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
