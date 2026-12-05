@@ -67,7 +67,6 @@ pub mod gpu {
             let k_d = k_cache[kv_idx].to_f32();
             let v_d = v_cache[kv_idx].to_f32();
 
-            // 1. Block-wide dot product: sum_{d = 0..head_dim} (q_d * k_d)
             let warp_sum = warp_reduce_sum(q_d * k_d);
             if lane == 0 {
                 unsafe {
@@ -92,10 +91,8 @@ pub mod gpu {
             thread::sync_threads();
 
             let score = unsafe { smem.read() };
-            // Wait for all threads to read `score` before the next iteration overwrites `SMEM`.
             thread::sync_threads();
 
-            // 2. Online softmax + weighted V accumulation
             let new_m = m.max(score);
             let rescale = if l == 0.0 { 0.0 } else { (m - new_m).exp() };
             let w = (score - new_m).exp();
