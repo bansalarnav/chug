@@ -66,6 +66,7 @@ pub mod gpu {
             }
         }
         thread::sync_threads();
+
         let inv_rms;
         unsafe {
             inv_rms = smem.read();
