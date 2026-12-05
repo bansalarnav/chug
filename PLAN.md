@@ -24,9 +24,11 @@ weights and perform inference itself. Existing engines are references and
 benchmark baselines, rather than the backend behind a Rust wrapper.
 
 The original motivation was efficient inference for DeepSeek V4.1 Flash or
-GLM-5.3-Flash. Those remain possible later targets. First build a useful engine
-for a substantial model on hardware already available, with reusable support
-for tensor parallelism, pipeline parallelism, and additional architectures.
+GLM-5.3-Flash. Those remain possible later targets, alongside
+`thinkingmachines/Inkling-2-Mini` and `Qwen/Qwen4-35B-A3B` as concrete smaller
+MoE / hybrid-architecture targets for `bly`. First build a useful engine for a
+substantial dense model on hardware already available, with reusable support for
+tensor parallelism, pipeline parallelism, and additional architectures.
 
 ## Initial target
 
@@ -119,8 +121,10 @@ Separate these responsibilities:
 - Request scheduling and memory admission.
 - Tokenization, conversation formatting, sampling, and output parsing.
 
-Session state must allow more than a conventional KV cache. Future architectures
-may need recurrent state, sliding windows, or other persistent data. A new model
+Session state must allow more than a conventional one-cache-per-physical-layer
+KV layout. Future architectures may need fixed-size recurrent state (such as
+Gated DeltaNet in Qwen4-35B-A3B), sparse-indexed or sliding-window KV caches, or
+per-pass KV/gated state for looped layers (as in Inkling 2 Mini). A new model
 may require new operations or kernels; an adapter cannot eliminate that work.
 
 Begin with compiled-in Rust model implementations. Dynamic plugins and a general
@@ -217,14 +221,48 @@ budgets, not just aggregate tokens per second.
 
 ### 6. Test extensibility and grow toward the original models
 
-Add a second architecture to validate the adapter interfaces. Then choose a
-smaller MoE target to develop routing, grouped expert execution, and expert
-placement before attempting GLM-5.3-Flash or DeepSeek V4.1 Flash.
+Add a second architecture to validate the adapter interfaces, using
+`thinkingmachines/Inkling-2-Mini` (~26.4B physical parameters, ~3.4B active /
+~5.4B effective across looping) and `Qwen/Qwen4-35B-A3B` (~35B core / ~3.8B
+active, plus ~20.5B Per-Layer N-gram Embedding and ~2B MTP) as concrete smaller
+MoE targets before attempting GLM-5.3-Flash or DeepSeek V4.1 Flash.
+
+`thinkingmachines/Inkling-2-Mini` fits on `bly` and exercises:
+
+- Sparse MoE routing, grouped expert execution, and expert placement (8 of 128
+  routed experts per layer).
+- Looped transformer execution (24 physical layers — 6 prelude, 12 loop-core
+  layers executed 3×, 6 coda — producing 48 logical layers where each loop pass
+  maintains its own KV cache and gated messages), decoupling logical cache
+  slots from physical weight layers and constraining PP stage splits around the
+  loop core.
+- Hybrid local (sliding-window) and global attention cache management.
+- Mixed-precision weight formats (native NVFP4 on layers 0–19 and experts,
+  MXFP8 on layers 20–23, BF16/FP32 attention, routers, loop controllers, and LM
+  head). Because `bly`'s A4500s (`sm_86`) lack native FP4/FP8 Tensor Cores,
+  running native quantized weights there requires software dequantization into
+  BF16/FP16 compute kernels (or a BF16 checkpoint where available).
+- Text-only decoding first; vision encoder inputs and the bundled `DSpark`
+  draft speculator follow once text inference matches reference outputs.
+
+`Qwen/Qwen4-35B-A3B` exercises a complementary set of boundaries:
+
+- Hybrid 3:1 linear/sparse attention across 40 layers (30 Gated DeltaNet layers
+  with fixed-size recurrent state, 32 V / 16 QK heads of dim 128; 10 Qwen Sparse
+  Attention layers with 16 Q / 2 KV heads of dim 256, partial RoPE dim 64, and
+  an MQA block indexer). Note that 2 KV heads forces KV-head replication under
+  TP4 (whereas TP2 / PP2 divides evenly).
+- Sparse MoE with 256 routed experts (top-8) plus 1 shared expert.
+- Per-Layer N-gram Embedding (PLE / Engram, ~20.5B): full BF16 weights + PLE
+  (~114 GB) exceed `bly`'s 80 GB VRAM, making host-RAM/SSD table lookup or
+  weight quantization a concrete requirement rather than an abstract feature.
+- Text-only decoding first; multimodal (image/video) inputs and the built-in
+  Multi-Token Prediction (MTP) drafter follow once text inference is validated.
 
 Pursue quantization, prefix reuse, session persistence, CUDA graphs, kernel
-fusion, speculative decoding, and offloading as measurements justify them.
-Select actual weight formats and later models when reaching those milestones;
-their tooling and availability may change.
+fusion, megakernels, speculative decoding, and offloading as measurements
+justify them. Select actual weight formats and later models when reaching those
+milestones; their tooling and availability may change.
 
 ## Correctness and performance principles
 

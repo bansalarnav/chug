@@ -15,7 +15,7 @@ use cuda_host::EmbeddedModuleError;
 /// Consumers bind only the individual kernel modules they need via
 /// `<kernel_mod>::gpu::from_module(Arc::clone(&module))`.
 pub fn load_module(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
-    // Loading through a `#[cuda_module]` keeps `libchug.rlib`'s embedded
-    // artifact anchor linked into downstream binaries.
-    Ok(Arc::clone(elemwise::gpu::load(ctx)?.as_cuda_module()))
+    // SAFETY: All kernel modules in this crate are compiled from this binary's
+    // own `cuda-oxide` artifact bundle and match their declared contracts.
+    Ok(Arc::clone(unsafe { elemwise::gpu::load(ctx)? }.as_cuda_module()))
 }

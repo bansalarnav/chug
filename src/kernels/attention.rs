@@ -4,7 +4,9 @@ use cuda_device::cuda_module;
 #[allow(clippy::too_many_arguments)]
 pub mod gpu {
 
-    use cuda_device::{kernel, thread, warp, DisjointSlice, SharedArray};
+    use cuda_device::{
+        DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+    };
 
     use crate::dtype::FloatElem;
 
@@ -17,15 +19,25 @@ pub mod gpu {
         val
     }
 
-    // Launch Config:
-    //   - Grid:  (n_q_tokens, n_q_heads, 1)
-    //   - Block: (head_dim, 1, 1)  -- must be a multiple of 32 (e.g. 128)
     #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            n_kv_heads > 0,
+            head_dim > 0,
+            q.len() >= n_q_tokens * n_q_heads * head_dim,
+            out.len() >= n_q_tokens * n_q_heads * head_dim,
+            k_cache.len() >= (past_len + n_q_tokens) * n_kv_heads * head_dim,
+            v_cache.len() >= (past_len + n_q_tokens) * n_kv_heads * head_dim,
+        ),
+    )]
     pub fn gqa_attention<T: FloatElem>(
         q: &[T],
         k_cache: &[T],
         v_cache: &[T],
-        mut out: DisjointSlice<T>,
+        mut out: DisjointSlice<T, thread::Index2D<1>>,
         n_q_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
@@ -36,9 +48,10 @@ pub mod gpu {
         let token_idx = thread::blockIdx_x();
         let q_head_idx = thread::blockIdx_y();
         let d = thread::threadIdx_x();
-        if token_idx >= n_q_tokens || q_head_idx >= n_q_heads || d >= head_dim {
+        if token_idx >= n_q_tokens || q_head_idx >= n_q_heads {
             return;
         }
+        let in_bounds = d < head_dim;
 
         let group_size = n_q_heads / n_kv_heads;
         let k_head_idx = q_head_idx / group_size;
@@ -48,14 +61,14 @@ pub mod gpu {
         let q_idx = (token_idx as usize) * q_stride
             + (q_head_idx as usize) * (head_dim as usize)
             + (d as usize);
-        let q_d = q[q_idx].to_f32();
+        let q_d = if in_bounds { q[q_idx].to_f32() } else { 0.0 };
 
         static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
         let smem = (&raw mut SMEM).cast::<f32>();
 
         let lane = warp::lane_id();
         let warp_id = warp::warp_id();
-        let num_warps = thread::blockDim_x() / 32;
+        let num_warps = thread::blockDim_x().div_ceil(32);
 
         let mut m = f32::NEG_INFINITY;
         let mut l = 0.0f32;
@@ -63,9 +76,12 @@ pub mod gpu {
 
         let kv_head_offset = (k_head_idx as usize) * (head_dim as usize) + (d as usize);
         for s in 0..=(past_len + token_idx) {
-            let kv_idx = (s as usize) * kv_stride + kv_head_offset;
-            let k_d = k_cache[kv_idx].to_f32();
-            let v_d = v_cache[kv_idx].to_f32();
+            let (k_d, v_d) = if in_bounds {
+                let kv_idx = (s as usize) * kv_stride + kv_head_offset;
+                (k_cache[kv_idx].to_f32(), v_cache[kv_idx].to_f32())
+            } else {
+                (0.0, 0.0)
+            };
 
             let warp_sum = warp_reduce_sum(q_d * k_d);
             if lane == 0 {
@@ -101,9 +117,11 @@ pub mod gpu {
             m = new_m;
         }
 
-        // SAFETY: Each (token_idx, q_head_idx, d) uniquely owns one element of `out`.
-        unsafe {
-            *out.get_unchecked_mut(q_idx) = T::from_f32(acc_d / l);
+        if in_bounds {
+            // SAFETY: Each (token_idx, q_head_idx, d) uniquely owns one element of `out`.
+            unsafe {
+                *out.get_unchecked_mut(q_idx) = T::from_f32(acc_d / l);
+            }
         }
     }
 }

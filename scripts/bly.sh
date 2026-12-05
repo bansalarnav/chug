@@ -36,6 +36,7 @@ Commands:
   build [oxide args...]  Compile chug for ${CHUG_ARCH} (glibc 2.34) inside the container
   sync                   Rsync built binary + runtime .so libs to ${BLY_HOST}:${BLY_REMOTE_DIR}
   run [-- app args...]   Build locally, sync to ${BLY_HOST}, and run on its GPUs
+  test-kernels           Build & run the standalone kernel test binary on ${BLY_HOST}
   exec <cmd...>          Run an arbitrary command inside the builder container
   shell                  Open an interactive shell inside the builder container
   clean-remote           Remove ${BLY_REMOTE_DIR} on ${BLY_HOST}
@@ -61,6 +62,7 @@ docker_cmd() {
 }
 
 ensure_image() {
+  docker_cmd info >/dev/null
   if ! docker_cmd image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     echo "Builder image '$IMAGE_NAME' not found. Running init..." >&2
     cmd_init
@@ -116,7 +118,7 @@ cmd_build() {
     oxide_flags+=(--materialize-cubin)
   fi
   echo "==> Building $CHUG_BIN_NAME for $CHUG_ARCH (glibc 2.34)..."
-  run_in_container cargo oxide "${oxide_flags[@]}" build --arch "$CHUG_ARCH" "$@"
+  run_in_container cargo oxide "${oxide_flags[@]}" build --arch "$CHUG_ARCH" "$@" -- --release --bin "$CHUG_BIN_NAME"
 
   mkdir -p "$DIST_DIR/bin"
   if [[ ! -f "$CACHE_DIR/target/release/$CHUG_BIN_NAME" ]]; then
@@ -193,6 +195,10 @@ main() {
     build) cmd_build "$@" ;;
     sync) cmd_sync "$@" ;;
     run) cmd_run "$@" ;;
+    test-kernels)
+      CHUG_BIN_NAME=test_kernels
+      cmd_run "$@"
+      ;;
     exec) cmd_exec "$@" ;;
     shell) cmd_shell "$@" ;;
     clean-remote) cmd_clean_remote "$@" ;;

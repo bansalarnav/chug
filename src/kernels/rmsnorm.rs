@@ -3,7 +3,9 @@ use cuda_device::cuda_module;
 #[cuda_module]
 pub mod gpu {
 
-    use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
+    use cuda_device::{
+        DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+    };
 
     use crate::dtype::FloatElem;
 
@@ -16,10 +18,13 @@ pub mod gpu {
         val
     }
 
-    // Launch config -
-    //      - Grid - (n_rows)
-    //      - Block Size - min(hidden_dim, 1024); Must be a multiple of 32
     #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        dynamic_shared = 0,
+        requires = (hidden_dim > 0, x.len() == out.len(), weight.len() >= hidden_dim),
+    )]
     pub fn rmsnorm<T: FloatElem>(
         x: &[T],
         weight: &[T],
@@ -54,7 +59,7 @@ pub mod gpu {
         unsafe {
             let mut global_sum = 0.0;
             if warp::warp_id() == 0 {
-                if warp::lane_id() < (block_dim / 32) {
+                if warp::lane_id() < block_dim.div_ceil(32) {
                     global_sum = smem.add(warp::lane_id() as usize).read()
                 }
                 global_sum = warp_reduce_sum(global_sum);

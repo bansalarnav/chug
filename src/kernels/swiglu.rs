@@ -2,11 +2,17 @@ use cuda_device::cuda_module;
 
 #[cuda_module]
 pub mod gpu {
-    use cuda_device::{DisjointSlice, kernel, thread};
+    use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 
     use crate::{dtype::FloatElem, kernels::device_ops::swiglu::swiglu_elem};
 
     #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        dynamic_shared = 0,
+        requires = (intermediate_dim > 0, gate_up.len() >= out.len() * 2),
+    )]
     pub fn swiglu<T: FloatElem>(gate_up: &[T], mut out: DisjointSlice<T>, intermediate_dim: u32) {
         let d = intermediate_dim as usize;
         if d == 0 {

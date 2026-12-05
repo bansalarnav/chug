@@ -3,17 +3,25 @@ use cuda_device::cuda_module;
 #[cuda_module]
 #[allow(clippy::too_many_arguments)]
 pub mod gpu {
-    use cuda_device::{DisjointSlice, kernel, thread};
+    use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 
     use crate::{dtype::FloatElem, kernels::device_ops::rope::rope_neox_pair};
 
-    /// Launch config:
-    /// - grid  = (n_tokens, n_q_heads + n_kv_heads, 1)
-    /// - block = (head_dim / 2, 1, 1)
     #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            head_dim > 0,
+            positions.len() >= n_tokens,
+            q.len() >= n_tokens * n_q_heads * head_dim,
+            k.len() >= n_tokens * n_kv_heads * head_dim,
+        ),
+    )]
     pub fn rope_neox<T: FloatElem>(
-        q: DisjointSlice<T>,
-        k: DisjointSlice<T>,
+        q: DisjointSlice<T, thread::Index2D<1>>,
+        k: DisjointSlice<T, thread::Index2D<1>>,
         positions: &[i64],
         n_tokens: u32,
         n_q_heads: u32,
@@ -36,8 +44,9 @@ pub mod gpu {
         let Some(&pos) = positions.get(token) else {
             return;
         };
-        let inv_freq = theta.powf(-2.0 * (pair as f32) / (hd as f32));
-        let (sin, cos) = ((pos as f32) * inv_freq).sin_cos();
+        let inv_freq = (theta as f64).powf(-2.0 * (pair as f64) / (hd as f64));
+        let (sin, cos) = ((pos as f64) * inv_freq).sin_cos();
+        let (sin, cos) = (sin as f32, cos as f32);
 
         let (mut slice, base) = if head < n_q {
             (q, (token * n_q + head) * hd)
