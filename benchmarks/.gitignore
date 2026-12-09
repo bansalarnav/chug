@@ -70,3 +70,17 @@
 !/qwen3-32b/round3/results/quantization.png
 !/qwen3-32b/round3/results/serving-comparison.png
 !/qwen3-32b/round3/results/thermal-repeat.png
+
+# Whitelisted directory: rust-tp2-pp2-engine
+!/rust-tp2-pp2-engine/
+!/rust-tp2-pp2-engine/**
+/rust-tp2-pp2-engine/target/
+/rust-tp2-pp2-engine/.dist/
+/rust-tp2-pp2-engine/.oxide-artifacts/
+/rust-tp2-pp2-engine/**/*.ll
+/rust-tp2-pp2-engine/**/*.ptx
+/rust-tp2-pp2-engine/**/*.bc
+/rust-tp2-pp2-engine/**/*.cubin
+/rust-tp2-pp2-engine/**/*.ltoir
+/rust-tp2-pp2-engine/**/*.nvvm
+/rust-tp2-pp2-engine/**/*.so

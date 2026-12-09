@@ -1,0 +1,7 @@
+layout,input_tokens,reps,median_e2e_s,effective_prefill_tok_s
+TP1+PP4 (devices=[0, 1, 2, 3]),128,3,0.1399,915.13
+TP1+PP4 (devices=[0, 1, 2, 3]),512,3,0.2599,1970.19
+TP1+PP4 (devices=[0, 1, 2, 3]),1024,3,0.4177,2451.24
+TP1+PP4 (devices=[0, 1, 2, 3]),2048,3,0.7569,2705.75
+TP1+PP4 (devices=[0, 1, 2, 3]),4096,3,1.5567,2631.22
+TP1+PP4 (devices=[0, 1, 2, 3]),8192,3,2.9848,2744.60
