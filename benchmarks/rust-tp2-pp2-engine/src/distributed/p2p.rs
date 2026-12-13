@@ -68,7 +68,7 @@ impl fmt::Display for P2pError {
         match self {
             Self::LibraryLoad(msg) => write!(f, "failed to load libcuda for P2P: {msg}"),
             Self::Driver(err) => write!(f, "CUDA driver error in P2P: {err}"),
-            Self::CudaStatus(code) => write!(f, "cuMemcpyPeerAsync failed with CUresult={code}"),
+            Self::CudaStatus(code) => write!(f, "CUDA driver error CUresult={code}"),
         }
     }
 }
@@ -232,6 +232,17 @@ pub unsafe fn memcpy_dtoh_prefix<T>(
     src_ptr: u64,
     stream: &CudaStream,
 ) -> Result<(), P2pError> {
+    unsafe { memcpy_dtoh_async_prefix(dst, src_ptr, stream)?; }
+    stream.synchronize()?;
+    Ok(())
+}
+
+/// # Safety
+/// The pinned destination must remain live and untouched, and the device
+/// source valid and unchanged until the stream completes the copy.
+pub(crate) unsafe fn memcpy_dtoh_async_prefix<T>(
+    dst: &mut [T], src_ptr: u64, stream: &CudaStream,
+) -> Result<(), P2pError> {
     let num_bytes = std::mem::size_of_val(dst);
     if num_bytes == 0 {
         return Ok(());
@@ -249,7 +260,6 @@ pub unsafe fn memcpy_dtoh_prefix<T>(
     if status != CUDA_SUCCESS {
         return Err(P2pError::CudaStatus(status));
     }
-    stream.synchronize()?;
     Ok(())
 }
 

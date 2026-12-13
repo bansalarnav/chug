@@ -1,0 +1,3 @@
+layout,input_tokens,output_tokens,concurrency,reps,median_e2e_s,median_ttft_ms,median_tpot_ms,median_decode_tok_s,median_agg_output_tok_s
+"TP2+PP2 (devices=[0, 1, 2, 3])",128,32,96,3,7.3634,1927.45,173.65,5.76,417.20
+"TP2+PP2 (devices=[0, 1, 2, 3])",128,32,192,3,10.6031,3519.10,226.89,4.41,579.45

@@ -1,7 +1,7 @@
 //! Multi-GPU TP+PP pipelined inference coordinator.
 //!
-//! Spawns 1 dedicated OS thread per GPU and drives 2-microbatch ping-pong
-//! pipelining across PP stages with double-buffered P2P hidden-state transfers
+//! Spawns 1 dedicated OS thread per GPU and drives microbatch
+//! pipelining across PP stages with slot-buffered P2P hidden-state transfers
 //! and vocab-parallel argmax sampling.
 
 use std::collections::VecDeque;
@@ -17,8 +17,8 @@ use crate::distributed::nccl::NcclComm;
 use crate::distributed::p2p::enable_all_peer_access;
 use crate::distributed::topology::ParallelConfig;
 use crate::engine::worker::{
-    GpuWorker, MicrobatchMeta, NextStagePeer, StageHandoff, Tp2Peer, Tp4Peer, WorkerCommand,
-    WorkerOutput,
+    Boundary, GpuWorker, MicrobatchMeta, NextStagePeer, PeerFence, ProjectionTiles, StageHandoff,
+    Tp2Peer, Tp4Peer, WorkerCommand, WorkerOutput,
 };
 use crate::model::config::ModelConfig;
 use crate::model::safetensors::SafetensorsStore;
@@ -37,12 +37,36 @@ pub struct BatchGenerationResult {
     pub aggregate_output_tok_s: f64,
 }
 
+// Only immutable data is shared between concurrent pipelines. In particular,
+// TP peer pointers, graph executables and KV addresses belong to one lane.
+struct SharedModel {
+    concurrent: Arc<std::sync::atomic::AtomicBool>,
+    weights: Vec<Arc<StageWeights>>,
+    trace_origins: Vec<Arc<cuda_core::CudaEvent>>,
+    contexts: Vec<Arc<CudaContext>>,
+    autotuned: AutotunedAlgos,
+    p2p_pairs: usize,
+}
+
+/// A lane can only be driven alongside its parent, with matching TP fences.
+pub struct IndependentLane(PipelineEngine);
+
 pub struct PipelineEngine {
+    model: Arc<SharedModel>,
+    tiles: Arc<std::sync::RwLock<ProjectionTiles>>,
     pub cfg: ModelConfig,
     pub parallel: ParallelConfig,
     pub max_seqs: usize,
     pub max_seq_len: usize,
     pub max_batch_tokens: usize,
+    num_slots: usize,
+    active_slots: usize,
+    balance_prefill: bool,
+    overlap: bool,
+    boundary: Boundary,
+    ring: bool,
+    ring_allocated: bool,
+    merge_pairs: bool,
     stage0_txs: Vec<Sender<WorkerCommand>>,
     coord_rx: Receiver<WorkerOutput>,
     handles: Vec<JoinHandle<()>>,
@@ -57,18 +81,151 @@ impl PipelineEngine {
         max_seq_len: usize,
         max_batch_tokens: usize,
     ) -> Result<Self, String> {
-        let t0 = Instant::now();
         let cfg = ModelConfig::from_dir(model_dir)?;
         cfg.validate_tp(parallel.tp_size)?;
-        let placements = parallel.placements(cfg.num_hidden_layers);
         let store = Arc::new(SafetensorsStore::open(model_dir)?);
+        Self::start(
+            cfg,
+            parallel,
+            max_seqs,
+            max_seq_len,
+            max_batch_tokens,
+            Some(store),
+            None,
+        )
+    }
+
+    /// A separately scheduled batch on the same GPUs. Each lane owns a
+    /// disjoint KV arena so even identical local sequence IDs cannot alias.
+    pub fn fork_lane(
+        &self,
+        max_seqs: usize,
+        max_seq_len: usize,
+    ) -> Result<IndependentLane, String> {
+        if self.parallel.tp_size > 2 || max_seqs == 0 || max_seq_len == 0 {
+            return Err("independent lanes require TP1 or TP2 and nonempty capacity".into());
+        }
+        Self::start(
+            self.cfg.clone(),
+            self.parallel.clone(),
+            max_seqs,
+            max_seq_len,
+            self.max_batch_tokens,
+            None,
+            Some(self.model.clone()),
+        )
+        .map(IndependentLane)
+    }
+
+    /// Run disjoint batches on the same weights. Host-exchanged events on
+    /// both lanes prevent circular waits between independent device barriers.
+    pub fn generate_concurrent(
+        &mut self,
+        lane: &mut IndependentLane,
+        left: &[Vec<u32>],
+        right: &[Vec<u32>],
+        output: usize,
+    ) -> Result<(BatchGenerationResult, BatchGenerationResult), String> {
+        if !Arc::ptr_eq(&self.model, &lane.0.model) {
+            return Err("lane belongs to another pipeline".into());
+        }
+        lane.0
+            .set_pipeline_schedule(self.active_slots, self.overlap)?;
+        lane.0.set_balance_prefill(self.balance_prefill);
+        self.model
+            .concurrent
+            .store(true, std::sync::atomic::Ordering::Release);
+        let result = thread::scope(|scope| {
+            let worker = scope.spawn(|| lane.0.generate_batch(right, output, false));
+            let a = self.generate_batch(left, output, false);
+            let b = worker.join().map_err(|_| "second lane panicked")?;
+            Ok((a?, b?))
+        });
+        self.model
+            .concurrent
+            .store(false, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    /// Zero disables tiling. A schedule change is safe between completed bursts.
+    pub fn set_projection_tiles(&mut self, schedule: ProjectionTiles) -> Result<(), String> {
+        let rows = schedule.rows;
+        if rows != 0 && (rows < 16 || rows % 8 != 0 || rows > self.max_batch_tokens) {
+            return Err("tile rows must be 0 or a multiple of 8 in 16..=max_batch_tokens".into());
+        }
+        *self.tiles.write().map_err(|_| "tile schedule poisoned")? = schedule;
+        Ok(())
+    }
+
+    fn start(
+        cfg: ModelConfig,
+        parallel: ParallelConfig,
+        max_seqs: usize,
+        max_seq_len: usize,
+        max_batch_tokens: usize,
+        store: Option<Arc<SafetensorsStore>>,
+        shared: Option<Arc<SharedModel>>,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let tiles = Arc::new(std::sync::RwLock::new(ProjectionTiles::default()));
+        let num_slots = match std::env::var("CHUG_PP_SLOTS") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("CHUG_PP_SLOTS must be a positive integer")?,
+            Err(_) => parallel.pp_size,
+        };
+        if num_slots < parallel.pp_size || num_slots > max_seqs.max(parallel.pp_size) {
+            return Err("CHUG_PP_SLOTS must be between pp_size and max(max_seqs, pp_size)".into());
+        }
+        let mut placements = parallel.placements(cfg.num_hidden_layers);
+        // Stage 2 also owns the vocabulary projection. Let the caller shift
+        // complete transformer layers without moving any weights at runtime.
+        if let Ok(value) = std::env::var("CHUG_PP_LAYERS") {
+            let counts = value
+                .split(',')
+                .map(|v| v.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "expected layer counts separated by commas")?;
+            if counts.len() != parallel.pp_size
+                || counts.contains(&0)
+                || counts.iter().copied().try_fold(0usize, usize::checked_add)
+                    != Some(cfg.num_hidden_layers)
+            {
+                return Err(
+                    "CHUG_PP_LAYERS needs one positive count per stage summing to the model depth"
+                        .into(),
+                );
+            }
+            let mut offset = 0;
+            for (ranks, n) in placements.chunks_mut(parallel.tp_size).zip(counts) {
+                for p in ranks {
+                    p.layer_start = offset;
+                    p.layer_end = offset + n;
+                }
+                offset += n;
+            }
+        }
+        if let Some(model) = &shared {
+            if placements
+                .iter()
+                .zip(&model.weights)
+                .any(|(p, w)| p.layer_end - p.layer_start != w.layers.len())
+            {
+                return Err("shared lane must keep the same layer partition".into());
+            }
+        }
 
         // 1. Create CUDA contexts and non-blocking streams for all participating GPUs.
         let mut contexts = Vec::with_capacity(placements.len());
         let mut streams = Vec::with_capacity(placements.len());
-        for p in &placements {
-            let ctx = CudaContext::new(p.device_id as usize)
-                .map_err(|e| format!("CudaContext::new({}) failed: {e}", p.device_id))?;
+        for (idx, p) in placements.iter().enumerate() {
+            let ctx = match &shared {
+                Some(model) => Arc::clone(&model.contexts[idx]),
+                None => CudaContext::new(p.device_id as usize)
+                    .map_err(|e| format!("CudaContext::new({}) failed: {e}", p.device_id))?,
+            };
             let stream = ctx
                 .new_stream()
                 .map_err(|e| format!("CudaContext::new_stream({}) failed: {e}", p.device_id))?;
@@ -77,8 +234,11 @@ impl PipelineEngine {
         }
 
         // 2. Enable P2P access across all capable GPU pairs (NVLink + PCIe).
-        let p2p_pairs = enable_all_peer_access(&contexts)
-            .map_err(|e| format!("enable_all_peer_access failed: {e}"))?;
+        let p2p_pairs = match &shared {
+            Some(model) => model.p2p_pairs,
+            None => enable_all_peer_access(&contexts)
+                .map_err(|e| format!("enable_all_peer_access failed: {e}"))?,
+        };
 
         // 3. Initialize one NCCL communicator per PP stage (skip for TP2 when P2P NVLink handles all-reduce, saving ~300 MiB/GPU).
         let need_nccl = parallel.tp_size > 1 && !(parallel.tp_size == 2 && p2p_pairs > 0);
@@ -96,11 +256,12 @@ impl PipelineEngine {
 
         // 4. Load sharded weights, KV caches, and scratch buffers in parallel across GPUs.
         let max_sample_seqs = max_seqs.next_multiple_of(16).max(16);
-        let loaded: Vec<Result<(StageWeights, StageKvCache, ScratchBuffers), String>> =
+        let loaded: Vec<Result<(Arc<StageWeights>, StageKvCache, ScratchBuffers), String>> =
             thread::scope(|s| {
                 let mut tasks = Vec::with_capacity(placements.len());
                 for (idx, placement) in placements.iter().enumerate() {
-                    let store = Arc::clone(&store);
+                    let store = store.clone();
+                    let resident = shared.as_ref().map(|model| model.weights[idx].clone());
                     let cfg = cfg.clone();
                     let placement = placement.clone();
                     let ctx = Arc::clone(&contexts[idx]);
@@ -108,19 +269,28 @@ impl PipelineEngine {
                     tasks.push(s.spawn(move || {
                         ctx.bind_to_thread()
                             .map_err(|e| format!("gpu {} bind: {e}", placement.device_id))?;
-                        let weights = StageWeights::load(&store, &cfg, &placement, &stream)?;
-                        let kv = StageKvCache::new(&cfg, &placement, max_seqs, max_seq_len, &stream)?;
+                        let weights = match resident {
+                            Some(weights) => weights,
+                            None => Arc::new(StageWeights::load(
+                                store.as_deref().ok_or("missing model store")?,
+                                &cfg,
+                                &placement,
+                                &stream,
+                            )?),
+                        };
+                        let kv =
+                            StageKvCache::new(&cfg, &placement, max_seqs, max_seq_len, &stream)?;
                         let scratch = ScratchBuffers::new(
                             &cfg,
                             &placement,
                             max_batch_tokens,
                             max_sample_seqs,
-                            max_seq_len,
+                            num_slots,
                             &stream,
                         )?;
-                        stream
-                            .synchronize()
-                            .map_err(|e| format!("gpu {} sync after load: {e}", placement.device_id))?;
+                        stream.synchronize().map_err(|e| {
+                            format!("gpu {} sync after load: {e}", placement.device_id)
+                        })?;
                         Ok((weights, kv, scratch))
                     }));
                 }
@@ -169,7 +339,9 @@ impl PipelineEngine {
         }
 
         // 4b. Startup single-GPU cuBLASLt top-16 autotuning for decode shapes (zero extra VRAM, race-free).
-        let autotuned: AutotunedAlgos = {
+        let autotuned: AutotunedAlgos = if let Some(model) = &shared {
+            model.autotuned.clone()
+        } else {
             let t_at = Instant::now();
             let h = cfg.hidden_size;
             let n_q_local = cfg.num_attention_heads / parallel.tp_size;
@@ -229,7 +401,8 @@ impl PipelineEngine {
                 weights_vec[last_idx].lm_head.as_ref(),
                 scratch_vec[last_idx].logits_buf.as_ref(),
             ) {
-                let vocab_shard = weights_vec[last_idx].vocab_end - weights_vec[last_idx].vocab_start;
+                let vocab_shard =
+                    weights_vec[last_idx].vocab_end - weights_vec[last_idx].vocab_start;
                 let tuner_lm = CublasHandle::new(&contexts[last_idx], AutotunedAlgos::new())
                     .map_err(|e| format!("autotune lm cublas init: {e}"))?;
                 let mut lm_jobs = Vec::new();
@@ -245,8 +418,9 @@ impl PipelineEngine {
                         ));
                     }
                 }
-                let lm_algos = unsafe { tuner_lm.autotune_bf16_shapes(&streams[last_idx], &lm_jobs) }
-                    .map_err(|e| format!("autotune lm_head: {e}"))?;
+                let lm_algos =
+                    unsafe { tuner_lm.autotune_bf16_shapes(&streams[last_idx], &lm_jobs) }
+                        .map_err(|e| format!("autotune lm_head: {e}"))?;
                 algos.extend(lm_algos);
             }
             eprintln!(
@@ -255,6 +429,39 @@ impl PipelineEngine {
                 t_at.elapsed().as_secs_f64()
             );
             algos
+        };
+
+        let concurrent = shared
+            .as_ref()
+            .map(|m| m.concurrent.clone())
+            .unwrap_or_default();
+        let mut fences: Vec<_> = if parallel.tp_size == 2 && !need_nccl {
+            (0..parallel.pp_size)
+                .flat_map(|_| PeerFence::pair(concurrent.clone()))
+                .map(Some)
+                .collect()
+        } else {
+            (0..placements.len()).map(|_| None).collect()
+        };
+        let model = if let Some(model) = shared {
+            model
+        } else {
+            let mut trace_origins = Vec::new();
+            if std::env::var("CHUG_LANE_TRACE").as_deref() == Ok("1") {
+                for stream in &streams {
+                    let origin = stream.record_event(Some(0)).map_err(|e| e.to_string())?;
+                    origin.synchronize().map_err(|e| e.to_string())?;
+                    trace_origins.push(Arc::new(origin));
+                }
+            }
+            Arc::new(SharedModel {
+                concurrent,
+                trace_origins,
+                weights: weights_vec.clone(),
+                contexts: contexts.clone(),
+                autotuned: autotuned.clone(),
+                p2p_pairs,
+            })
         };
 
         // 5. Wire up channels: coordinator <-> stage 0, stage s -> stage s+1, last stage -> coordinator.
@@ -304,7 +511,10 @@ impl PipelineEngine {
             let nccl = nccls_flat[idx].take();
             let next_peer = if !placement.is_last_stage {
                 let dst_idx = (placement.pp_rank + 1) * parallel.tp_size + placement.tp_rank;
+                let other = dst_idx ^ 1;
                 Some(NextStagePeer {
+                    sibling: (parallel.tp_size == 2)
+                        .then(|| (hidden_ptrs[idx ^ 1].clone(), hidden_ptrs[other].clone())),
                     ctx: Arc::clone(&contexts[dst_idx]),
                     hidden_slot_ptrs: hidden_ptrs[dst_idx].clone(),
                     handoff_tx: handoff_txs[idx].take().unwrap(),
@@ -359,6 +569,9 @@ impl PipelineEngine {
                 next_peer,
                 coord_tx,
                 autotuned.clone(),
+                tiles.clone(),
+                model.trace_origins.get(idx).cloned(),
+                fences[idx].take(),
             )?;
 
             let handle = thread::Builder::new()
@@ -377,17 +590,108 @@ impl PipelineEngine {
             t0.elapsed().as_secs_f64()
         );
 
-        Ok(Self {
+        let mut engine = Self {
+            boundary: Boundary::Dma,
+            model,
+            tiles,
             cfg,
             parallel,
             max_seqs,
             max_seq_len,
             max_batch_tokens,
+            num_slots,
+            active_slots: num_slots,
+            balance_prefill: std::env::var("CHUG_BALANCE_PREFILL").as_deref() == Ok("1"),
+            merge_pairs: std::env::var("CHUG_PP_MERGE").as_deref() == Ok("1"),
+            ring_allocated: std::env::var("CHUG_PP_RING").as_deref() == Ok("1"),
+            ring: std::env::var("CHUG_PP_RING").as_deref() == Ok("1"),
+            overlap: std::env::var("CHUG_PP_OVERLAP").as_deref() != Ok("0"),
             stage0_txs,
             coord_rx,
             handles,
             next_step_id: 0,
-        })
+        };
+        if let Ok(value) = std::env::var("CHUG_BOUNDARY") {
+            engine.set_boundary(&value)?;
+        }
+        Ok(engine)
+    }
+
+    /// Change scheduling between completed bursts without reloading weights,
+    /// retuning GEMMs, or changing the allocated slot buffers.
+    pub fn set_pipeline_schedule(&mut self, slots: usize, overlap: bool) -> Result<(), String> {
+        if !(1..=self.num_slots).contains(&slots) {
+            return Err(format!(
+                "requested {slots} slots, allocated {}",
+                self.num_slots
+            ));
+        }
+        self.active_slots = slots;
+        self.overlap = overlap;
+        Ok(())
+    }
+
+    /// Spread prompt work across slots without changing decode batch sizes.
+    pub fn set_balance_prefill(&mut self, enabled: bool) {
+        self.balance_prefill = enabled;
+    }
+
+    /// Toggle the preallocated I/O streams between completed bursts.
+    pub fn set_io_ring(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled && !self.ring_allocated {
+            return Err("set CHUG_PP_RING=1 before loading the engine".into());
+        }
+        self.ring = enabled;
+        Ok(())
+    }
+
+    /// Pair adjacent prefill slots for larger decode GEMMs once both finish.
+    pub fn set_merge_pairs(&mut self, enabled: bool) {
+        self.merge_pairs = enabled;
+    }
+
+    /// Select between completed bursts. Graph caches include this choice.
+    pub fn set_boundary(&mut self, name: &str) -> Result<(), String> {
+        let mode = match name {
+            "dma" => Boundary::Dma,
+            "push" => Boundary::Push,
+            "local" => Boundary::Local,
+            "stream" => Boundary::Stream,
+            _ => return Err(format!("unknown CHUG_BOUNDARY {name}")),
+        };
+        if mode != Boundary::Dma {
+            let world = self.parallel.world_size();
+            if self.parallel.pp_size < 2
+                || self.parallel.tp_size > 2
+                || self.model.p2p_pairs != world * (world - 1)
+                || self.cfg.hidden_size % 64 != 0
+                || (self.cfg.intermediate_size / self.parallel.tp_size) % 32 != 0
+            {
+                return Err(
+                    "boundary kernel needs PP, TP1/2, full peer access and aligned dimensions"
+                        .into(),
+                );
+            }
+            if mode == Boundary::Stream && self.parallel.tp_size == 2 {
+                let lib = crate::kernels::cuda_ffi::ChugCudaLib::load()?;
+                for pair in self
+                    .parallel
+                    .device_ids
+                    .chunks_exact(2)
+                    .take(self.parallel.pp_size - 1)
+                {
+                    if !lib.native_atomics(pair[1], pair[0]) {
+                        return Err("streamed TP2 requires native peer atomics".into());
+                    }
+                }
+            }
+        }
+        self.boundary = mode;
+        Ok(())
+    }
+
+    pub fn pipeline_capacity(&self) -> usize {
+        self.num_slots
     }
 
     fn dispatch_stage0(&self, meta: MicrobatchMeta) -> Result<(), String> {
@@ -400,8 +704,8 @@ impl PipelineEngine {
 
     /// Runs a burst of `prompts`, generating `max_new_tokens` per prompt (greedy).
     ///
-    /// With `pp_size > 1` and `prompts.len() >= 2`, splits the burst into 2
-    /// microbatches that ping-pong across Stage 0 and Stage 1 simultaneously.
+    /// With `pp_size > 1` and `prompts.len() >= 2`, splits the burst into
+    /// independent microbatches with one in-flight step per slot.
     /// With `prompts.len() == 1` and long prompts, pipelines prefill chunks across stages.
     pub fn generate_batch(
         &mut self,
@@ -440,7 +744,7 @@ impl PipelineEngine {
         // Single-request pipelined prefill fast path (for long prefill on PP>1)
         if n_reqs == 1 && self.parallel.pp_size > 1 && prompts[0].len() >= 512 {
             let prompt = &prompts[0];
-            let num_slots = self.parallel.pp_size;
+            let num_slots = self.active_slots;
             let target_chunk = if self.parallel.pp_size >= 4 {
                 if prompt.len() <= 1024 {
                     128
@@ -475,6 +779,9 @@ impl PipelineEngine {
                     } else {
                         Vec::new()
                     },
+                    overlap: self.overlap,
+                    ring: self.ring,
+                    boundary: self.boundary,
                     sample_all_sequential: false,
                 });
                 pos = end;
@@ -495,7 +802,11 @@ impl PipelineEngine {
                         }
                     }
                 }
-                match self.coord_rx.recv().map_err(|_| "worker closed".to_string())? {
+                match self
+                    .coord_rx
+                    .recv()
+                    .map_err(|_| "worker closed".to_string())?
+                {
                     WorkerOutput::Error(e) => return Err(e),
                     WorkerOutput::ChunkDone { slot, .. } => {
                         chunk_acks[slot] += 1;
@@ -544,11 +855,18 @@ impl PipelineEngine {
                     positions: vec![cur_pos],
                     seq_ids: vec![0],
                     sample_indices: vec![0],
+                    overlap: self.overlap,
+                    ring: self.ring,
+                    boundary: self.boundary,
                     sample_all_sequential: true,
                 })?;
                 let mut gathered = Vec::with_capacity(self.parallel.tp_size);
                 while gathered.len() < self.parallel.tp_size {
-                    match self.coord_rx.recv().map_err(|_| "worker closed".to_string())? {
+                    match self
+                        .coord_rx
+                        .recv()
+                        .map_err(|_| "worker closed".to_string())?
+                    {
                         WorkerOutput::Error(e) => return Err(e),
                         WorkerOutput::Sampled {
                             tp_rank, vals, ids, ..
@@ -574,7 +892,7 @@ impl PipelineEngine {
         }
 
         // General multi-request / PP-stage microbatch pipelining path!
-        let num_mb = self.parallel.pp_size.min(n_reqs).max(1);
+        let num_mb = self.active_slots.min(n_reqs).max(1);
 
         struct MbState {
             slot: usize,
@@ -589,18 +907,8 @@ impl PipelineEngine {
         }
 
         let mut mbs: Vec<MbState> = Vec::with_capacity(num_mb);
-        let mut ranges = Vec::with_capacity(num_mb);
-        let base_n = n_reqs / num_mb;
-        let rem_n = n_reqs % num_mb;
-        let mut cur_r = 0usize;
-        for s in 0..num_mb {
-            let len = base_n + usize::from(s < rem_n);
-            ranges.push(cur_r..(cur_r + len));
-            cur_r += len;
-        }
-
-        for (slot, range) in ranges.into_iter().enumerate() {
-            let req_ids: Vec<usize> = range.collect();
+        let groups = partition_prompts(prompts, num_mb, self.balance_prefill);
+        for (slot, req_ids) in groups.into_iter().enumerate() {
             let mut prefill_chunks = VecDeque::new();
             let mut cur_token_ids = Vec::new();
             let mut cur_positions = Vec::new();
@@ -618,8 +926,7 @@ impl PipelineEngine {
             let mut all_sample_reqs = Vec::new();
             for &rid in &req_ids {
                 let p = &prompts[rid];
-                if !cur_token_ids.is_empty() && cur_token_ids.len() + p.len() > prefill_chunk_cap
-                {
+                if !cur_token_ids.is_empty() && cur_token_ids.len() + p.len() > prefill_chunk_cap {
                     let step_id = self.next_step_id;
                     self.next_step_id += 1;
                     let n_tok = cur_token_ids.len();
@@ -631,6 +938,9 @@ impl PipelineEngine {
                         positions: std::mem::take(&mut cur_positions),
                         seq_ids: std::mem::take(&mut cur_seq_ids),
                         sample_indices: std::mem::take(&mut cur_sample_indices),
+                        overlap: self.overlap,
+                        ring: self.ring,
+                        boundary: self.boundary,
                         sample_all_sequential: false,
                     });
                     all_sample_reqs.push(std::mem::take(&mut cur_sample_reqs));
@@ -662,6 +972,9 @@ impl PipelineEngine {
                             positions: std::mem::take(&mut cur_positions),
                             seq_ids: std::mem::take(&mut cur_seq_ids),
                             sample_indices: std::mem::take(&mut cur_sample_indices),
+                            overlap: self.overlap,
+                            ring: self.ring,
+                            boundary: self.boundary,
                             sample_all_sequential: false,
                         });
                         all_sample_reqs.push(std::mem::take(&mut cur_sample_reqs));
@@ -680,6 +993,9 @@ impl PipelineEngine {
                     positions: cur_positions,
                     seq_ids: cur_seq_ids,
                     sample_indices: cur_sample_indices,
+                    overlap: self.overlap,
+                    ring: self.ring,
+                    boundary: self.boundary,
                     sample_all_sequential: false,
                 });
                 all_sample_reqs.push(cur_sample_reqs);
@@ -707,7 +1023,37 @@ impl PipelineEngine {
         let mut pending_sampled: Vec<Vec<(usize, Vec<f32>, Vec<u32>)>> = vec![Vec::new(); num_mb];
         let mut pending_chunk_acks = vec![0usize; num_mb];
 
+        // No KV copy is needed. The sequence IDs still address the same rows.
+        let mut waiting = vec![self.merge_pairs && max_new_tokens > 1; num_mb];
+        if num_mb % 2 == 1 {
+            waiting[num_mb - 1] = false;
+        }
         loop {
+            for left in (0..num_mb.saturating_sub(1)).step_by(2) {
+                if !waiting[left] {
+                    continue;
+                }
+                let right = left + 1;
+                if slot_in_use[left]
+                    || slot_in_use[right]
+                    || !mbs[left].prefill_chunks.is_empty()
+                    || !mbs[right].prefill_chunks.is_empty()
+                {
+                    continue;
+                }
+                waiting[left] = false;
+                waiting[right] = false;
+                let (before, after) = mbs.split_at_mut(right);
+                let (a, b) = (&mut before[left], &mut after[0]);
+                if a.active_reqs.len() + b.active_reqs.len() <= self.max_batch_tokens {
+                    a.active_reqs.append(&mut b.active_reqs);
+                    a.cur_tokens.append(&mut b.cur_tokens);
+                    a.cur_positions.append(&mut b.cur_positions);
+                    a.in_decode = !a.active_reqs.is_empty();
+                    a.done = !a.in_decode;
+                    b.done = true;
+                }
+            }
             // Dispatch work for any idle slot that isn't done.
             for mb in &mut mbs {
                 if mb.done || slot_in_use[mb.slot] {
@@ -723,7 +1069,7 @@ impl PipelineEngine {
                         mb.in_decode = true;
                     }
                 }
-                if mb.in_decode && !mb.done && !slot_in_use[mb.slot] {
+                if mb.in_decode && !mb.done && !slot_in_use[mb.slot] && !waiting[mb.slot] {
                     if mb.decode_steps_left == 0 || mb.active_reqs.is_empty() {
                         mb.done = true;
                         continue;
@@ -739,6 +1085,9 @@ impl PipelineEngine {
                         positions: mb.cur_positions.clone(),
                         seq_ids: mb.active_reqs.iter().map(|&r| r as u32).collect(),
                         sample_indices: (0..n as u32).collect(),
+                        overlap: self.overlap,
+                        ring: self.ring,
+                        boundary: self.boundary,
                         sample_all_sequential: true,
                     };
                     self.dispatch_stage0(meta)?;
@@ -751,7 +1100,11 @@ impl PipelineEngine {
             }
 
             // Wait for the next completion message from the last stage.
-            match self.coord_rx.recv().map_err(|_| "worker closed".to_string())? {
+            match self
+                .coord_rx
+                .recv()
+                .map_err(|_| "worker closed".to_string())?
+            {
                 WorkerOutput::Error(e) => return Err(e),
                 WorkerOutput::ChunkDone { slot, .. } => {
                     pending_chunk_acks[slot] += 1;
@@ -785,8 +1138,7 @@ impl PipelineEngine {
                             {
                                 first_token_at[rid] = Some(now);
                                 output_tokens[rid].push(tok);
-                                let is_eos =
-                                    stop_on_eos && self.cfg.eos_token_ids.contains(&tok);
+                                let is_eos = stop_on_eos && self.cfg.eos_token_ids.contains(&tok);
                                 if max_new_tokens == 1 || is_eos {
                                     finished_at[rid] = Some(now);
                                 } else {
@@ -808,15 +1160,11 @@ impl PipelineEngine {
                             let mut next_active = Vec::with_capacity(mb.active_reqs.len());
                             let mut next_cur_tokens = Vec::with_capacity(mb.active_reqs.len());
                             let mut next_cur_positions = Vec::with_capacity(mb.active_reqs.len());
-                            for ((&rid, &pos), &tok) in mb
-                                .active_reqs
-                                .iter()
-                                .zip(&mb.cur_positions)
-                                .zip(&next_toks)
+                            for ((&rid, &pos), &tok) in
+                                mb.active_reqs.iter().zip(&mb.cur_positions).zip(&next_toks)
                             {
                                 output_tokens[rid].push(tok);
-                                let is_eos =
-                                    stop_on_eos && self.cfg.eos_token_ids.contains(&tok);
+                                let is_eos = stop_on_eos && self.cfg.eos_token_ids.contains(&tok);
                                 if mb.decode_steps_left == 0 || is_eos {
                                     finished_at[rid] = Some(now);
                                 } else {
@@ -913,5 +1261,55 @@ fn build_result(
         total_elapsed_s,
         total_output_tokens,
         aggregate_output_tok_s,
+    }
+}
+
+fn partition_prompts(prompts: &[Vec<u32>], slots: usize, balance: bool) -> Vec<Vec<usize>> {
+    let count = prompts.len();
+    let limit = |i| count / slots + usize::from(i < count % slots);
+    let mut groups: Vec<Vec<usize>> = (0..slots).map(|i| Vec::with_capacity(limit(i))).collect();
+    if balance && slots > 1 && prompts.iter().any(|p| p.len() != prompts[0].len()) {
+        // Longest first, using token count as a proxy for prefill cost.
+        // Sequence IDs still index the original KV rows and result vectors.
+        let mut ids: Vec<_> = (0..count).collect();
+        ids.sort_by_key(|&i| std::cmp::Reverse(prompts[i].len()));
+        let mut loads = vec![0usize; slots];
+        for id in ids {
+            let slot = (0..slots)
+                .filter(|&i| groups[i].len() < limit(i))
+                .min_by_key(|&i| loads[i])
+                .unwrap();
+            loads[slot] += prompts[id].len();
+            groups[slot].push(id);
+        }
+        // Assignment and service order solve different problems. Short
+        // requests should not sit behind every long prompt in their slot.
+        for group in &mut groups {
+            group.sort_by_key(|&id| prompts[id].len());
+        }
+    } else {
+        let mut ids = 0..count;
+        for (i, group) in groups.iter_mut().enumerate() {
+            group.extend(ids.by_ref().take(limit(i)));
+        }
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition_prompts;
+
+    #[test]
+    fn balance_preserves_sequence_ids_and_slot_sizes() {
+        let prompts = vec![vec![0; 2], vec![0; 2], vec![0; 8], vec![0; 8], vec![0; 1]];
+        assert_eq!(
+            partition_prompts(&prompts, 2, false),
+            [vec![0, 1, 2], vec![3, 4]]
+        );
+        assert_eq!(
+            partition_prompts(&prompts, 2, true),
+            [vec![4, 0, 2], vec![1, 3]]
+        );
     }
 }

@@ -141,7 +141,7 @@ fn parse_args() -> Result<CliArgs, String> {
 }
 
 fn usage() -> String {
-    "Usage: chug <generate|verify|bench|prefill-bench> [options]\n\
+    "Usage: chug <generate|verify|bench|pp-bench|ring-bench|ring-profile|boundary-bench|prefill-bench> [options]\n\
      Options:\n\
        --model <dir>              HuggingFace model directory (default: /dev/shm/arnavb9-qwen3-32b)\n\
        --tp <N>                   Tensor parallel size (default: 2)\n\
@@ -229,7 +229,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 8,
                 false,
             )?;
-            println!("=== Verify C=4 (2-microbatch ping-pong) ===");
+            println!("=== Verify C=4 ===");
             let mut all_match = res1.output_tokens[0] == expected;
             for (i, toks) in res4.output_tokens.iter().enumerate() {
                 let eq = *toks == expected;
@@ -242,6 +242,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                     println!("  decoded : {:?}", text);
                 }
             }
+
+            // Identical prompts cannot detect a swapped slot. Vary both operands
+            // and compare each request against its own isolated decode.
+            let mut distinct = vec![prompt_ids.clone(); 4];
+            let mut isolated = Vec::new();
+            for (i, prompt) in distinct.iter_mut().enumerate() {
+                prompt[7] -= i as u32;
+                prompt[11] -= i as u32;
+                let single = engine.generate_batch(std::slice::from_ref(prompt), 4, false)?;
+                isolated.push(single.output_tokens[0].clone());
+            }
+            let mixed = engine.generate_batch(&distinct, 4, false)?;
+            if mixed.output_tokens != isolated {
+                return Err(format!(
+                    "mixed batch mismatch: {:?} vs {isolated:?}",
+                    mixed.output_tokens
+                )
+                .into());
+            }
+            println!("=== Mixed batch matches isolated requests ===");
 
             if !all_match {
                 return Err("verification mismatch against reference fixture!".into());
@@ -287,7 +307,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 res.total_elapsed_s,
             );
         }
-        "bench" => {
+        "bench" | "pp-bench" | "ring-bench" | "ring-profile" | "boundary-bench" => {
             let max_c = *args.concurrencies.iter().max().unwrap_or(&1);
             let max_seqs = if args.max_seqs > 0 {
                 args.max_seqs
@@ -321,6 +341,238 @@ fn main() -> Result<(), Box<dyn Error>> {
             // Warmup cuBLAS/NCCL/kernels
             let warm = make_prompts(2.min(max_c));
             let _ = engine.generate_batch(&warm, 4, false)?;
+
+            if args.mode == "boundary-bench" {
+                let depth = parallel.pp_size;
+                let mut modes = vec![
+                    ("original", depth, false, "dma"),
+                    ("async", depth, true, "dma"),
+                ];
+                match std::env::var("CHUG_SWEEP").as_deref().unwrap_or("all") {
+                    "all" | "kernel" => {
+                        modes.extend([
+                            ("push", depth, true, "push"),
+                            ("local", depth, true, "local"),
+                            ("stream", depth, true, "stream"),
+                        ]);
+                        if std::env::var("CHUG_SWEEP").as_deref() != Ok("kernel") {
+                            modes.extend([
+                                ("deep_control", 2 * depth, false, "dma"),
+                                ("deep", 2 * depth, true, "dma"),
+                            ]);
+                        }
+                    }
+                    "capacity" => modes.push(("deep", 2 * depth, true, "dma")),
+                    "probe" => modes.truncate(1),
+                    _ => return Err("CHUG_SWEEP must be all, kernel, capacity or probe".into()),
+                }
+                let configure =
+                    |engine: &mut PipelineEngine, slots, ring, mode: &str| -> Result<(), String> {
+                        engine.set_pipeline_schedule(slots, true)?;
+                        engine.set_merge_pairs(false);
+                        engine.set_io_ring(ring)?;
+                        engine.set_boundary(mode)
+                    };
+                let diff = |a: &[Vec<u32>], b: &[Vec<u32>]| {
+                    a.iter()
+                        .flatten()
+                        .zip(b.iter().flatten())
+                        .filter(|(i, j)| i != j)
+                        .count()
+                };
+                println!(
+                    "tp,pp,requests,rep,mode,slots,rows,seconds,tok_s,median_ttft_ms,median_tpot_ms,median_e2e_ms,diff_original,diff_control"
+                );
+                for &c in &args.concurrencies {
+                    let prompts = make_prompts(c);
+                    let short = prompts.iter().map(|p| vec![p[0]]).collect::<Vec<_>>();
+                    for &(_, slots, ring, mode) in &modes {
+                        configure(&mut engine, slots, ring, mode)?;
+                        engine.generate_batch(&short, 4, false)?;
+                    }
+                    for rep in 0..args.reps {
+                        let mut results = std::collections::BTreeMap::new();
+                        for &(name, slots, ring, mode) in &modes {
+                            configure(&mut engine, slots, ring, mode)?;
+                            let r = engine.generate_batch(&prompts, args.output_len, false)?;
+                            if r.output_tokens.len() != c
+                                || r.output_tokens.iter().any(|t| t.len() != args.output_len)
+                            {
+                                return Err("incomplete generation".into());
+                            }
+                            if rep == 0
+                                && let Ok(dir) = std::env::var("CHUG_TOKEN_DIR")
+                            {
+                                let bytes: Vec<_> = r
+                                    .output_tokens
+                                    .iter()
+                                    .flatten()
+                                    .flat_map(|t| t.to_le_bytes())
+                                    .collect();
+                                std::fs::write(format!("{dir}/{c}-{name}.bin"), bytes)?;
+                            }
+                            results.insert(name, r);
+                        }
+                        for &(name, slots, _, _) in &modes {
+                            let r = &results[name];
+                            let original =
+                                diff(&r.output_tokens, &results["original"].output_tokens);
+                            let control = match name {
+                                "stream" => Some("local"),
+                                "push" => Some("async"),
+                                "deep" if results.contains_key("deep_control") => {
+                                    Some("deep_control")
+                                }
+                                "async" => Some("original"),
+                                _ => None,
+                            };
+                            let delta =
+                                control.map(|k| diff(&r.output_tokens, &results[k].output_tokens));
+                            let change = delta.map(|n| n.to_string()).unwrap_or_default();
+                            println!(
+                                "{},{},{c},{rep},{name},{slots},{},{:.6},{:.3},{:.3},{:.3},{:.3},{original},{change}",
+                                parallel.tp_size,
+                                depth,
+                                c.div_ceil(slots),
+                                r.total_elapsed_s,
+                                r.aggregate_output_tok_s,
+                                median(&mut r.ttft_ms.clone()),
+                                median(&mut r.tpot_ms.clone()),
+                                median(&mut r.e2e_ms.clone())
+                            );
+                            if delta.is_some_and(|d| d != 0) {
+                                return Err(
+                                    format!("{name} mismatched its control at C={c}").into()
+                                );
+                            }
+                        }
+                        modes.reverse();
+                    }
+                }
+                return Ok(());
+            }
+            if args.mode == "ring-profile" {
+                // Capture one warmed burst. The optional collector is loaded
+                // only via LD_PRELOAD so normal runs have no CUPTI dependency.
+                let prompts = make_prompts(max_c);
+                engine.generate_batch(&prompts, 5, false)?;
+                let process = libloading::os::unix::Library::this();
+                let activity =
+                    unsafe { process.get::<unsafe extern "C" fn(i32)>(b"ring_activity\0")? };
+                unsafe {
+                    activity(1);
+                }
+                let result = engine.generate_batch(&prompts, args.output_len, false);
+                unsafe {
+                    activity(0);
+                }
+                println!("profiled {:.3} tokens/s", result?.aggregate_output_tok_s);
+                return Ok(());
+            }
+
+            if args.mode == "ring-bench" {
+                let mut modes = (parallel.pp_size..=engine.pipeline_capacity())
+                    .flat_map(|slots| [(slots, false, false), (slots, true, false)])
+                    .collect::<Vec<_>>();
+                if engine.pipeline_capacity() == 2 * parallel.pp_size {
+                    modes.push((engine.pipeline_capacity(), true, true));
+                }
+                println!(
+                    "concurrency,rep,slots,ring,merge,e2e_s,output_tok_s,ttft_ms,tpot_ms,different_from_depth"
+                );
+                for &c in &args.concurrencies {
+                    let prompts = make_prompts(c);
+                    for &(slots, ring, merge) in &modes {
+                        engine.set_pipeline_schedule(slots, true)?;
+                        engine.set_io_ring(ring)?;
+                        engine.set_merge_pairs(merge);
+                        engine.generate_batch(&prompts, 5, false)?;
+                    }
+                    for rep in 0..args.reps {
+                        let mut results = Vec::new();
+                        for &(slots, ring, merge) in &modes {
+                            engine.set_pipeline_schedule(slots, true)?;
+                            engine.set_io_ring(ring)?;
+                            engine.set_merge_pairs(merge);
+                            let mut r = engine.generate_batch(&prompts, args.output_len, false)?;
+                            let ttft = median(&mut r.ttft_ms);
+                            let tpot = median(&mut r.tpot_ms);
+                            results.push((slots, ring, r, ttft, tpot, merge));
+                        }
+                        let baseline = &results
+                            .iter()
+                            .find(|(s, ring, ..)| *s == parallel.pp_size && !ring)
+                            .unwrap()
+                            .2
+                            .output_tokens;
+                        for (slots, ring, r, ttft, tpot, merge) in &results {
+                            let control = &results
+                                .iter()
+                                .find(|(s, on, ..)| s == slots && !on)
+                                .unwrap()
+                                .2
+                                .output_tokens;
+                            if !merge && *control != r.output_tokens {
+                                return Err(format!("ring mismatch at c={c}, slots={slots}").into());
+                            }
+                            let diff = baseline
+                                .iter()
+                                .flatten()
+                                .zip(r.output_tokens.iter().flatten())
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            println!(
+                                "{c},{rep},{slots},{ring},{merge},{:.6},{:.3},{ttft:.3},{tpot:.3},{diff}",
+                                r.total_elapsed_s, r.aggregate_output_tok_s
+                            );
+                        }
+                        modes.reverse();
+                    }
+                }
+                return Ok(());
+            }
+
+            if args.mode == "pp-bench" {
+                // Same workers, tuning table, prompts and graph cache. Reverse
+                // the order on alternate repetitions to reduce clock drift.
+                let depth = parallel.pp_size;
+                let mut modes = vec![(1, false), (depth, false), (depth, true)];
+                if engine.pipeline_capacity() > depth {
+                    modes.push((engine.pipeline_capacity(), true));
+                }
+                println!("concurrency,rep,slots,overlap,e2e_s,output_tok_s");
+                for &c in &args.concurrencies {
+                    let prompts = make_prompts(c);
+                    for &(slots, overlap) in &modes {
+                        engine.set_pipeline_schedule(slots, overlap)?;
+                        engine.generate_batch(&prompts, args.output_len.min(4), false)?;
+                    }
+                    for rep in 0..args.reps {
+                        let mut reference = None;
+                        for &(slots, overlap) in &modes {
+                            engine.set_pipeline_schedule(slots, overlap)?;
+                            let result = engine.generate_batch(&prompts, args.output_len, false)?;
+                            println!(
+                                "{c},{rep},{slots},{overlap},{:.6},{:.3}",
+                                result.total_elapsed_s, result.aggregate_output_tok_s
+                            );
+                            if slots == depth {
+                                if let Some(tokens) = reference {
+                                    if tokens != result.output_tokens {
+                                        return Err(
+                                            "split-stream output differs from same-stream output"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                                reference = Some(result.output_tokens);
+                            }
+                        }
+                        modes.reverse();
+                    }
+                }
+                return Ok(());
+            }
 
             println!(
                 "layout,input_tokens,output_tokens,concurrency,reps,median_e2e_s,median_ttft_ms,median_tpot_ms,median_decode_tok_s,median_agg_output_tok_s"

@@ -1,0 +1,8 @@
+concurrency,slots,ring,merge,tok_s,vs_original_pct,vs_same_slots_pct,ttft_ms,tpot_ms,different_from_depth
+96,2,false,false,28.647,0.0,0.0,1925.365,0.0,0
+96,2,true,false,28.62,-0.09,-0.09,1929.216,0.0,0
+96,3,false,false,28.695,0.17,0.0,1923.154,0.0,0
+96,3,true,false,28.744,0.34,0.17,1919.394,0.0,0
+96,4,false,false,28.724,0.27,0.0,1919.455,0.0,0
+96,4,true,false,28.779,0.46,0.19,1917.456,0.0,0
+96,4,true,true,28.769,0.43,0.16,1917.872,0.0,0

@@ -868,3 +868,4 @@ int chug_p2p_add2_rmsnorm_vec8(
 }
 
 } // extern "C"
+#include "boundary.cuh"

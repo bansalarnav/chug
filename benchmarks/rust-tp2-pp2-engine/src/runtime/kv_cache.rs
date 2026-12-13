@@ -1,7 +1,7 @@
 //! Preallocated per-stage KV cache and activation scratch buffers.
 //!
 //! Zero device allocations happen during prefill or decode. `hidden_slots` is
-//! double-buffered (`[slot 0, slot 1]`) so pipeline stages can overlap P2P
+//! allocated per in-flight microbatch so pipeline stages can overlap P2P
 //! writes for microbatch `k` with compute on microbatch `k-1`.
 
 use std::sync::Arc;
@@ -64,7 +64,7 @@ impl StageKvCache {
 }
 
 pub struct ScratchBuffers {
-    /// Per-slot hidden states (`pp_size` slots of `[max_batch_tokens, hidden_size]`) for PP pipelining.
+    /// Per-slot hidden states (`num_slots` slots of `[max_batch_tokens, hidden_size]`) for PP pipelining.
     pub hidden_slots: Vec<DeviceBuffer<Bf16>>,
     pub norm_buf: DeviceBuffer<Bf16>,
     pub qkv_buf: DeviceBuffer<Bf16>,
@@ -106,7 +106,7 @@ impl ScratchBuffers {
         placement: &WorkerPlacement,
         max_batch_tokens: usize,
         max_sample_seqs: usize,
-        _max_seq_len: usize,
+        num_slots: usize,
         stream: &Arc<CudaStream>,
     ) -> Result<Self, String> {
         let h = cfg.hidden_size;
@@ -115,7 +115,6 @@ impl ScratchBuffers {
         let inter_local = cfg.intermediate_size / placement.tp_size;
         let hd = cfg.head_dim;
 
-        let num_slots = placement.pp_size.max(1);
         let mut hidden_slots = Vec::with_capacity(num_slots);
         let mut hidden_bytes = 0usize;
         for s in 0..num_slots {
@@ -152,7 +151,8 @@ impl ScratchBuffers {
         let embed_buf = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
             .map_err(|e| format!("scratch embed_buf: {e}"))?;
         let ar_flag =
-            DeviceBuffer::<u32>::zeroed(stream, 4).map_err(|e| format!("scratch ar_flag: {e}"))?;
+            DeviceBuffer::<u32>::zeroed(stream, 4 + max_batch_tokens.div_ceil(64) * h.div_ceil(64))
+                .map_err(|e| format!("scratch ar_flag: {e}"))?;
         let gate_up_buf = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * 2 * inter_local)
             .map_err(|e| format!("scratch gate_up: {e}"))?;
         let swiglu_buf = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * inter_local)

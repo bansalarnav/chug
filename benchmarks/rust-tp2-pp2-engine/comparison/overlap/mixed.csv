@@ -1,0 +1,16 @@
+mode,point,output,trial,schedule,seconds,tokens_per_s,mismatches_vs_baseline
+mixed,32,64,1,original,8.477056,241.593,0
+mixed,32,64,1,split,8.494299,241.103,0
+mixed,32,64,1,dual,9.023586,226.961,0
+mixed,32,64,1,dual_pp,10.452172,195.940,119
+mixed,32,64,1,balanced,7.121429,287.583,0
+mixed,32,64,2,balanced,7.132073,287.154,0
+mixed,32,64,2,dual_pp,10.486482,195.299,119
+mixed,32,64,2,dual,9.095910,225.156,0
+mixed,32,64,2,split,8.552403,239.465,0
+mixed,32,64,2,original,8.556786,239.342,0
+mixed,32,64,3,original,8.539718,239.821,0
+mixed,32,64,3,split,8.553550,239.433,0
+mixed,32,64,3,dual,9.093545,225.215,0
+mixed,32,64,3,dual_pp,10.472822,195.554,119
+mixed,32,64,3,balanced,7.143586,286.691,0

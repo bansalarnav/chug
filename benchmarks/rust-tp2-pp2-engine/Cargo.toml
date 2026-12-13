@@ -2,6 +2,7 @@
 name = "chug"
 version = "0.1.0"
 edition = "2024"
+default-run = "chug"
 
 [workspace]
 
@@ -15,3 +16,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+
+[[bin]]
+name = "paired"
+path = "comparison/paired.rs"
+
+[[bin]]
+name = "overlap"
+path = "comparison/overlap.rs"

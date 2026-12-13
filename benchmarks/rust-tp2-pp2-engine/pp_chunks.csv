@@ -1,0 +1,5 @@
+max_batch_tokens,input_tokens,output_tokens,concurrency,reps,median_e2e_s,median_ttft_ms,median_tpot_ms,median_decode_tok_s,median_agg_output_tok_s
+512,128,32,16,3,2.5554,451.81,67.24,14.87,200.36
+512,128,32,96,3,5.4735,1799.34,117.86,8.48,561.25
+256,128,32,16,3,2.5491,393.90,68.98,14.50,200.85
+256,128,32,96,3,5.7091,1877.69,123.05,8.13,538.09

@@ -12,8 +12,8 @@ use cuda_core::{CudaContext, CudaEvent, CudaStream, LaunchConfig1D, LaunchConfig
 
 use crate::distributed::nccl::{NcclComm, NcclRedOp};
 use crate::distributed::p2p::{
-    CudaGraphExec, memcpy_dtoh_prefix, memcpy_htod_prefix, memcpy_peer_async,
-    stream_begin_capture, stream_end_capture_instantiate, stream_wait_event_cross_ctx,
+    CudaGraphExec, memcpy_dtoh_prefix, memcpy_htod_prefix, memcpy_peer_async, stream_begin_capture,
+    stream_end_capture_instantiate, stream_wait_event_cross_ctx,
 };
 use crate::distributed::topology::WorkerPlacement;
 use crate::dtype::Bf16;
@@ -23,6 +23,14 @@ use crate::model::config::ModelConfig;
 use crate::model::weights::StageWeights;
 use crate::runtime::cublas::{AutotunedAlgos, CublasHandle};
 use crate::runtime::kv_cache::{ScratchBuffers, StageKvCache};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Boundary {
+    Dma,
+    Push,
+    Local,
+    Stream,
+}
 
 /// A single microbatch work unit flowing through the pipeline.
 #[derive(Clone, Debug)]
@@ -39,6 +47,9 @@ pub struct MicrobatchMeta {
     pub sample_indices: Vec<u32>,
     /// True if `sample_indices == 0..n_tokens` (decode fast path: skip gather_rows).
     pub sample_all_sequential: bool,
+    pub overlap: bool,
+    pub ring: bool,
+    pub boundary: Boundary,
 }
 
 /// Message passed from stage `s` to stage `s+1` for the same `tp_rank`.
@@ -79,6 +90,7 @@ pub enum WorkerCommand {
 /// Peer destination info for handing off hidden states to stage `pp_rank + 1`.
 #[derive(Clone)]
 pub struct NextStagePeer {
+    pub sibling: Option<(Vec<u64>, Vec<u64>)>,
     pub ctx: Arc<CudaContext>,
     pub hidden_slot_ptrs: Vec<u64>,
     pub handoff_tx: Sender<StageHandoff>,
@@ -111,16 +123,109 @@ struct SlotHostMeta {
     sample_indices: Vec<u32>,
 }
 
+// Keep timing events off the hot path unless explicitly requested. Read them
+// only after draining both streams so tracing never serializes the pipeline.
+#[derive(Default)]
+struct PipelineTrace {
+    events: Vec<(usize, usize, &'static str, CudaEvent)>,
+}
+
+impl PipelineTrace {
+    fn mark(
+        &mut self,
+        stream: &CudaStream,
+        step: usize,
+        rows: usize,
+        label: &'static str,
+    ) -> Result<(), String> {
+        if self.events.len() < 2048 {
+            let event = stream
+                .record_event(Some(0))
+                .map_err(|e| format!("trace {label}: {e}"))?;
+            self.events.push((step, rows, label, event));
+        }
+        Ok(())
+    }
+
+    fn report(&self, gpu: usize, shared_origin: Option<&CudaEvent>, stream: &CudaStream) {
+        if let Some(origin) = shared_origin {
+            let lane = stream.cu_stream() as usize;
+            for (step, rows, label, event) in &self.events {
+                if let Ok(ms) = origin.elapsed_ms(event) {
+                    eprintln!("lane_trace,{gpu},{lane},{step},{rows},{label},{ms:.6}");
+                }
+            }
+            return;
+        }
+        if let Some((_, _, _, origin)) = self.events.first() {
+            for (step, rows, label, event) in &self.events {
+                if let Ok(ms) = origin.elapsed_ms(event) {
+                    eprintln!("pp_trace,{gpu},{step},{rows},{label},{ms:.6}");
+                }
+            }
+        }
+    }
+}
+
+/// Cross-device fences for an independent TP2 lane. Two unrelated sets of
+/// spinning barriers can otherwise occupy the GPUs in opposite launch orders.
+/// Exchange recorded events, never wait for their completion on the host.
+pub struct PeerFence(
+    Sender<CudaEvent>,
+    Receiver<CudaEvent>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl PeerFence {
+    pub fn pair(active: Arc<std::sync::atomic::AtomicBool>) -> [Self; 2] {
+        let (a_tx, a_rx) = std::sync::mpsc::channel();
+        let (b_tx, b_rx) = std::sync::mpsc::channel();
+        [Self(a_tx, b_rx, active.clone()), Self(b_tx, a_rx, active)]
+    }
+
+    fn active(&self) -> bool {
+        self.2.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn rendezvous(&self, stream: &CudaStream) -> Result<(), String> {
+        let event = stream.record_event(None).map_err(|e| e.to_string())?;
+        self.0.send(event).map_err(|_| "TP peer stopped")?;
+        let ready = self.1.recv().map_err(|_| "TP peer stopped")?;
+        stream_wait_event_cross_ctx(stream, &ready).map_err(|e| e.to_string())
+    }
+}
+
+/// Updated between bursts, snapshotted once per stage. Never change a
+/// collective schedule in the middle of a TP group.
+#[derive(Default, Clone, Copy)]
+pub struct ProjectionTiles {
+    pub rows: usize,
+    pub overlap: bool,
+    pub decode_only: bool,
+}
+
 pub struct GpuWorker {
+    fence: Option<PeerFence>,
     pub placement: WorkerPlacement,
     pub cfg: ModelConfig,
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
+    copy_stream: Option<Arc<CudaStream>>,
+    input_stream: Option<Arc<CudaStream>>,
+    io_slots: Vec<super::ring::Slot>,
+    previous_start: Option<CudaEvent>,
+    drain: Option<super::ring::Drain>,
+    boundary: Boundary,
+    ring: bool,
+    reduction_stream: Arc<CudaStream>,
+    tiles: Arc<std::sync::RwLock<ProjectionTiles>>,
+    trace: Option<PipelineTrace>,
+    trace_origin: Option<Arc<CudaEvent>>,
     pub cublas: CublasHandle,
     pub nccl: Option<NcclComm>,
     pub fused_mod: fused::gpu::LoadedModule,
     pub cuda_lib: &'static ChugCudaLib,
-    pub weights: StageWeights,
+    pub weights: Arc<StageWeights>,
     pub kv: StageKvCache,
     pub scratch: ScratchBuffers,
     pub tp2_peer: Option<Tp2Peer>,
@@ -128,8 +233,10 @@ pub struct GpuWorker {
     pub next_peer: Option<NextStagePeer>,
     pub coord_tx: Sender<WorkerOutput>,
     host_meta: Vec<SlotHostMeta>,
-    warmed_decode_keys: HashSet<(usize, usize)>,
-    decode_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    graph_limit: usize,
+    recent_shapes: std::collections::VecDeque<(usize, bool, Boundary)>,
+    warmed_decode_keys: HashSet<(usize, usize, bool, Boundary)>,
+    decode_graphs: HashMap<(usize, usize, bool, Boundary), CudaGraphExec>,
 }
 
 impl GpuWorker {
@@ -140,7 +247,7 @@ impl GpuWorker {
         ctx: Arc<CudaContext>,
         stream: Arc<CudaStream>,
         nccl: Option<NcclComm>,
-        weights: StageWeights,
+        weights: Arc<StageWeights>,
         kv: StageKvCache,
         scratch: ScratchBuffers,
         tp2_peer: Option<Tp2Peer>,
@@ -148,6 +255,9 @@ impl GpuWorker {
         next_peer: Option<NextStagePeer>,
         coord_tx: Sender<WorkerOutput>,
         autotuned: AutotunedAlgos,
+        tiles: Arc<std::sync::RwLock<ProjectionTiles>>,
+        trace_origin: Option<Arc<CudaEvent>>,
+        fence: Option<PeerFence>,
     ) -> Result<Self, String> {
         ctx.bind_to_thread()
             .map_err(|e| format!("gpu {} bind: {e}", placement.device_id))?;
@@ -160,17 +270,61 @@ impl GpuWorker {
         let cuda_lib = ChugCudaLib::load()
             .map_err(|e| format!("gpu {} load libchug_cuda.so: {e}", placement.device_id))?;
 
-        let num_slots = placement.pp_size.max(1);
+        let allocate_ring = std::env::var("CHUG_PP_RING").as_deref() == Ok("1");
+        let mut io_slots = Vec::new();
+        let mut input_stream = None;
+        let mut drain = None;
+        if allocate_ring {
+            for _ in &scratch.hidden_slots {
+                io_slots
+                    .push(super::ring::Slot::new(&stream, &scratch).map_err(|e| e.to_string())?);
+            }
+            stream.synchronize().map_err(|e| e.to_string())?;
+            input_stream = Some(ctx.new_stream().map_err(|e| e.to_string())?);
+            if placement.is_last_stage {
+                drain = Some(super::ring::Drain::new(
+                    &ctx,
+                    io_slots.len(),
+                    scratch.max_sample_seqs,
+                    placement.tp_rank,
+                    coord_tx.clone(),
+                )?);
+            }
+        }
+        let copy_stream = if next_peer.is_some() || allocate_ring {
+            Some(
+                ctx.new_stream()
+                    .map_err(|e| format!("PP copy stream: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let num_slots = scratch.hidden_slots.len();
         let mut host_meta = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
             host_meta.push(SlotHostMeta::default());
         }
 
         Ok(Self {
+            fence,
+            reduction_stream: ctx.new_stream().map_err(|e| format!("TP stream: {e}"))?,
+            tiles,
             placement,
             cfg,
             ctx,
             stream,
+            copy_stream,
+            input_stream,
+            io_slots,
+            previous_start: None,
+            drain,
+            boundary: Boundary::Dma,
+            ring: false,
+            trace: (trace_origin.is_some()
+                || std::env::var("CHUG_RING_TRACE").as_deref() == Ok("1")
+                || (next_peer.is_some() && std::env::var("CHUG_PP_TRACE").as_deref() == Ok("1")))
+            .then(PipelineTrace::default),
+            trace_origin,
             cublas,
             nccl,
             fused_mod,
@@ -183,6 +337,10 @@ impl GpuWorker {
             next_peer,
             coord_tx,
             host_meta,
+            graph_limit: std::env::var("CHUG_GRAPH_SHAPES")
+                .map_or(Ok(0), |s| s.parse::<usize>())
+                .map_err(|_| "CHUG_GRAPH_SHAPES must be a nonnegative integer")?,
+            recent_shapes: Default::default(),
             warmed_decode_keys: HashSet::new(),
             decode_graphs: HashMap::new(),
         })
@@ -224,9 +382,45 @@ impl GpuWorker {
         }
 
         let _ = self.stream.synchronize();
+        let _ = self.reduction_stream.synchronize();
+        if let Some(input) = &self.input_stream {
+            let _ = input.synchronize();
+        }
+        if let Some(copy) = &self.copy_stream {
+            let _ = copy.synchronize();
+        }
+        if let Some(trace) = &self.trace {
+            trace.report(
+                self.placement.device_id as usize,
+                self.trace_origin.as_deref(),
+                &self.stream,
+            );
+        }
     }
 
     fn execute_stage(
+        &mut self,
+        meta: MicrobatchMeta,
+        incoming_event: Option<CudaEvent>,
+    ) -> Result<(), String> {
+        let slot = meta.slot;
+        self.ring = meta.ring;
+        self.boundary = if self.next_peer.is_some() {
+            meta.boundary
+        } else {
+            Boundary::Dma
+        };
+        if self.ring {
+            self.io_slots[slot].swap(&mut self.scratch);
+        }
+        let result = self.run_slot(meta, incoming_event);
+        if self.ring {
+            self.io_slots[slot].swap(&mut self.scratch);
+        }
+        result
+    }
+
+    fn run_slot(
         &mut self,
         meta: MicrobatchMeta,
         incoming_event: Option<CudaEvent>,
@@ -241,69 +435,137 @@ impl GpuWorker {
             ));
         }
 
+        // Keep host slices alive in `self.host_meta[slot]` for async H2D copies.
+        self.host_meta[slot].positions = meta.positions;
+        self.host_meta[slot].seq_ids = meta.seq_ids;
+        self.host_meta[slot].sample_indices = meta.sample_indices;
+
+        if self.ring {
+            let input = self.input_stream.as_ref().unwrap();
+            // Stage only one batch ahead. Once B can compute, upload A
+            // while C travels downstream. No wait for B to finish.
+            if let Some(start) = self.previous_start.take() {
+                stream_wait_event_cross_ctx(input, &start).map_err(|e| e.to_string())?;
+            }
+            let host = &self.host_meta[slot];
+            if let Some(t) = &mut self.trace {
+                t.mark(input, meta.step_id, m, "input_start")?;
+            }
+            self.io_slots[slot].upload(
+                input,
+                &self.scratch,
+                [
+                    &meta.token_ids,
+                    &host.positions,
+                    &host.seq_ids,
+                    if self.placement.is_last_stage && !meta.sample_all_sequential {
+                        &host.sample_indices
+                    } else {
+                        &[]
+                    },
+                ],
+            )?;
+            if let Some(t) = &mut self.trace {
+                t.mark(input, meta.step_id, m, "input_end")?;
+            }
+            let ready = input.record_event(None).map_err(|e| e.to_string())?;
+            stream_wait_event_cross_ctx(&self.stream, &ready).map_err(|e| e.to_string())?;
+        }
         // If receiving from previous stage, make our stream wait on the P2P transfer event.
         if let Some(ev) = incoming_event {
             stream_wait_event_cross_ctx(&self.stream, &ev)
                 .map_err(|e| format!("stream.wait(incoming): {e}"))?;
         }
 
-        // Keep host slices alive in `self.host_meta[slot]` for async H2D copies.
-        self.host_meta[slot].positions = meta.positions;
-        self.host_meta[slot].seq_ids = meta.seq_ids;
-        self.host_meta[slot].sample_indices = meta.sample_indices;
-
-        unsafe {
-            memcpy_htod_prefix(
-                self.scratch.positions.cu_deviceptr(),
-                &self.host_meta[slot].positions,
-                &self.stream,
-                false,
-            )
-            .map_err(|e| format!("htod positions: {e}"))?;
-            memcpy_htod_prefix(
-                self.scratch.seq_ids.cu_deviceptr(),
-                &self.host_meta[slot].seq_ids,
-                &self.stream,
-                false,
-            )
-            .map_err(|e| format!("htod seq_ids: {e}"))?;
-        }
-
-        // Stage 0: copy token_ids H2D before compute/graph launch.
-        if self.placement.is_first_stage {
-            self.host_meta[slot].token_ids = meta.token_ids;
+        if !self.ring {
             unsafe {
                 memcpy_htod_prefix(
-                    self.scratch.token_ids.cu_deviceptr(),
-                    &self.host_meta[slot].token_ids,
+                    self.scratch.positions.cu_deviceptr(),
+                    &self.host_meta[slot].positions,
                     &self.stream,
                     false,
                 )
-                .map_err(|e| format!("htod token_ids: {e}"))?;
+                .map_err(|e| format!("htod positions: {e}"))?;
+                memcpy_htod_prefix(
+                    self.scratch.seq_ids.cu_deviceptr(),
+                    &self.host_meta[slot].seq_ids,
+                    &self.stream,
+                    false,
+                )
+                .map_err(|e| format!("htod seq_ids: {e}"))?;
             }
+
+            // Stage 0: copy token_ids H2D before compute/graph launch.
+            if self.placement.is_first_stage {
+                self.host_meta[slot].token_ids = meta.token_ids;
+                unsafe {
+                    memcpy_htod_prefix(
+                        self.scratch.token_ids.cu_deviceptr(),
+                        &self.host_meta[slot].token_ids,
+                        &self.stream,
+                        false,
+                    )
+                    .map_err(|e| format!("htod token_ids: {e}"))?;
+                }
+            }
+        }
+        if let Some(trace) = &mut self.trace {
+            let label = match (&self.trace_origin, meta.sample_all_sequential) {
+                (Some(_), true) => "decode_start",
+                (Some(_), false) => "prefill_start",
+                _ => "compute_start",
+            };
+            trace.mark(&self.stream, meta.step_id, m, label)?;
+        }
+
+        if self.ring && self.placement.is_first_stage {
+            self.previous_start = Some(self.stream.record_event(None).map_err(|e| e.to_string())?);
         }
 
         // Fast path: replay cached CUDA Graph for steady-state decode (TP1/PP4, TP2+PP2, and TP4 small-m P2P)!
-        let can_graph = meta.sample_all_sequential
+        let can_graph = !self.fence.as_ref().is_some_and(PeerFence::active)
+            && meta.sample_all_sequential
             && (self.placement.tp_size == 1
                 || self.tp2_peer.is_some()
                 || (self.tp4_peer.is_some() && m <= 16))
             && std::env::var("CHUG_PROFILE").as_deref() != Ok("1");
-        let graph_key = (slot, m);
+        let graph_key = (slot, m, self.ring, self.boundary);
 
         if can_graph {
+            // Keep slots of a given decode shape together: dropping individual
+            // slot graphs can induce a miss on every step of a round robin.
+            if self.graph_limit > 0 {
+                let shape = (m, self.ring, self.boundary);
+                if self.recent_shapes.back() != Some(&shape) {
+                    self.recent_shapes.retain(|s| s != &shape);
+                    if self.recent_shapes.len() == self.graph_limit {
+                        let old = self.recent_shapes.pop_front().unwrap();
+                        let keep = |&(_, rows, ring, boundary): &(usize, usize, bool, Boundary)| {
+                            (rows, ring, boundary) != old
+                        };
+                        self.decode_graphs.retain(|key, _| keep(key));
+                        self.warmed_decode_keys.retain(keep);
+                    }
+                    self.recent_shapes.push_back(shape);
+                }
+            }
             if let Some(graph) = self.decode_graphs.get(&graph_key) {
                 graph
                     .launch(&self.stream)
                     .map_err(|e| format!("graph.launch: {e}"))?;
-                return self.finish_stage_after_compute(slot, meta.step_id, m, meta.sample_all_sequential);
+                return self.finish_stage_after_compute(
+                    slot,
+                    meta.step_id,
+                    m,
+                    meta.sample_all_sequential,
+                    meta.overlap,
+                );
             }
         }
 
         let capturing = can_graph && self.warmed_decode_keys.contains(&graph_key);
         if capturing {
-            stream_begin_capture(&self.stream)
-                .map_err(|e| format!("stream_begin_capture: {e}"))?;
+            stream_begin_capture(&self.stream).map_err(|e| format!("stream_begin_capture: {e}"))?;
         }
 
         self.enqueue_stage_compute(slot, m, meta.sample_all_sequential, meta.step_id)?;
@@ -319,7 +581,123 @@ impl GpuWorker {
             self.warmed_decode_keys.insert(graph_key);
         }
 
-        self.finish_stage_after_compute(slot, meta.step_id, m, meta.sample_all_sequential)
+        self.finish_stage_after_compute(
+            slot,
+            meta.step_id,
+            m,
+            meta.sample_all_sequential,
+            meta.overlap,
+        )
+    }
+
+    // A row tile owns its full hidden dimension, so its TP sum (and TP2
+    // residual + RMSNorm) can finish independently of all later rows.
+    fn project_tiles(
+        &mut self,
+        layer: usize,
+        slot: usize,
+        rows: usize,
+        tile: usize,
+        down: bool,
+        overlap: bool,
+    ) -> Result<(), String> {
+        let h = self.cfg.hidden_size;
+        let tp = self.placement.tp_size;
+        let weights = &self.weights.layers[layer];
+        let (x, w, k) = if down {
+            (
+                &self.scratch.swiglu_buf,
+                &weights.down_proj,
+                self.cfg.intermediate_size / tp,
+            )
+        } else {
+            (
+                &self.scratch.attn_out_buf,
+                &weights.o_proj,
+                self.cfg.num_attention_heads / tp * self.cfg.head_dim,
+            )
+        };
+        let index = usize::from(down);
+        let output = self.scratch.proj_out_bufs[index].cu_deviceptr();
+        let reduce = if overlap {
+            &self.reduction_stream
+        } else {
+            &self.stream
+        };
+        let bytes = std::mem::size_of::<Bf16>();
+        for start in (0..rows).step_by(tile) {
+            let len = tile.min(rows - start);
+            let offset = (start * h * bytes) as u64;
+            // Only real rows are used. The final tile may be short.
+            unsafe {
+                self.cublas
+                    .linear_raw::<Bf16>(
+                        &self.stream,
+                        x.cu_deviceptr() + (start * k * bytes) as u64,
+                        w.cu_deviceptr(),
+                        output + offset,
+                        len,
+                        h,
+                        k,
+                        1.0,
+                        0.0,
+                    )
+                    .map_err(|e| format!("layer {layer} tile projection: {e}"))?;
+            }
+            if overlap {
+                let ready = self.stream.record_event(None).map_err(|e| e.to_string())?;
+                stream_wait_event_cross_ctx(reduce, &ready).map_err(|e| e.to_string())?;
+            }
+            if let Some(peer) = self.tp2_peer {
+                let norm = if down {
+                    &self.weights.layers[layer + 1].input_layernorm
+                } else {
+                    &weights.post_attention_layernorm
+                };
+                if let Some(fence) = self.fence.as_ref().filter(|f| f.active()) {
+                    fence.rendezvous(reduce)?;
+                } else {
+                    unsafe {
+                        self.cuda_lib.p2p_barrier_2gpu(
+                            reduce,
+                            self.scratch.ar_flag.cu_deviceptr(),
+                            peer.flag_ptr,
+                        )?;
+                    }
+                }
+                unsafe {
+                    self.cuda_lib.p2p_add2_rmsnorm_vec8(
+                        reduce,
+                        self.scratch.hidden_slots[slot].cu_deviceptr() + offset,
+                        output + offset,
+                        peer.proj_out_ptrs[index] + offset,
+                        norm.cu_deviceptr(),
+                        self.scratch.norm_buf.cu_deviceptr() + offset,
+                        len,
+                        h,
+                        self.cfg.rms_norm_eps,
+                    )?;
+                }
+            } else {
+                let comm = self.nccl.as_mut().ok_or("missing tile communicator")?;
+                unsafe {
+                    comm.all_reduce_raw::<Bf16>(
+                        output + offset,
+                        output + offset,
+                        len * h,
+                        NcclRedOp::Sum,
+                        reduce,
+                    )
+                    .map_err(|e| format!("layer {layer} tile reduce: {e}"))?;
+                }
+            }
+        }
+        if !overlap {
+            return Ok(());
+        }
+        // Rejoin before the next layer reads normalized rows or reuses scratch.
+        let done = reduce.record_event(None).map_err(|e| e.to_string())?;
+        stream_wait_event_cross_ctx(&self.stream, &done).map_err(|e| e.to_string())
     }
 
     fn enqueue_stage_compute(
@@ -434,14 +812,18 @@ impl GpuWorker {
                         self.weights.vocab_end as u32,
                     )
                     .map_err(|e| format!("launch embed_lookup: {e}"))?;
-                self.fused_mod
-                    .p2p_barrier_2gpu(
-                        &self.stream,
-                        &launch_p2p_barrier,
-                        &mut self.scratch.ar_flag,
-                        peer.flag_ptr,
-                    )
-                    .map_err(|e| format!("embed p2p_barrier: {e}"))?;
+                if let Some(fence) = self.fence.as_ref().filter(|f| f.active()) {
+                    fence.rendezvous(&self.stream)?;
+                } else {
+                    self.fused_mod
+                        .p2p_barrier_2gpu(
+                            &self.stream,
+                            &launch_p2p_barrier,
+                            &mut self.scratch.ar_flag,
+                            peer.flag_ptr,
+                        )
+                        .map_err(|e| format!("embed p2p_barrier: {e}"))?;
+                }
                 let launch_esr = self
                     .fused_mod
                     .prepare_p2p_embed_sum_rmsnorm::<Bf16>(LaunchConfig1D::new(
@@ -629,7 +1011,20 @@ impl GpuWorker {
             std::time::Instant::now()
         };
 
+        // Keep the captured TP2 decode graph and the TP4 small-M path intact.
+        let schedule = *self.tiles.read().map_err(|_| "tile schedule poisoned")?;
+        let tile = schedule.rows;
+        let overlap_tiles = schedule.overlap;
+        let tiled = tile > 0
+            && (!schedule.decode_only || sample_all_sequential)
+            && m > tile
+            && !do_profile
+            && ((self.tp2_peer.is_some() && !sample_all_sequential && h % 8 == 0)
+                || (self.placement.tp_size == 4 && self.nccl.is_some() && m > 16));
+
         for l in 0..num_local {
+            // The last TP2 residual has no following layer norm.
+            let tiled_down = tiled && (self.tp2_peer.is_none() || l + 1 < num_local);
             // 1. QKV GEMM: [m, h] @ [qkv_dim, h]^T -> [m, qkv_dim]
             let ts = sync_t(&self.stream, do_profile);
             if use_gemv_qkv {
@@ -788,7 +1183,9 @@ impl GpuWorker {
 
             // 4. O projection -> proj_out_bufs[0]
             let ts = sync_t(&self.stream, do_profile);
-            if use_gemv_o {
+            if tiled {
+                self.project_tiles(l, slot, m, tile, false, overlap_tiles)?;
+            } else if use_gemv_o {
                 unsafe {
                     self.cuda_lib
                         .bf16_gemv_small_m(
@@ -825,7 +1222,9 @@ impl GpuWorker {
             }
 
             // 5+6. TP AllReduce + Residual Add + post_attention_layernorm
-            if let Some(peer) = self.tp4_peer.filter(|_| m <= 16) {
+            if tiled && self.tp2_peer.is_some() {
+                // project_tiles already updated hidden and norm_buf.
+            } else if let Some(peer) = self.tp4_peer.filter(|_| m <= 16) {
                 let ps_bufs = self
                     .scratch
                     .pair_sum_bufs
@@ -863,7 +1262,9 @@ impl GpuWorker {
                             self.scratch.hidden_slots[slot].cu_deviceptr(),
                             ps_bufs[0].cu_deviceptr(),
                             peer.pcie_pair_sum_ptrs[0],
-                            self.weights.layers[l].post_attention_layernorm.cu_deviceptr(),
+                            self.weights.layers[l]
+                                .post_attention_layernorm
+                                .cu_deviceptr(),
                             self.scratch.norm_buf.cu_deviceptr(),
                             m,
                             h,
@@ -877,14 +1278,18 @@ impl GpuWorker {
                 }
             } else if let Some(peer) = self.tp2_peer {
                 let ts = sync_t(&self.stream, do_profile);
-                self.fused_mod
-                    .p2p_barrier_2gpu(
-                        &self.stream,
-                        &launch_p2p_barrier,
-                        &mut self.scratch.ar_flag,
-                        peer.flag_ptr,
-                    )
-                    .map_err(|e| format!("layer {l} p2p_barrier(attn): {e}"))?;
+                if let Some(fence) = self.fence.as_ref().filter(|f| f.active()) {
+                    fence.rendezvous(&self.stream)?;
+                } else {
+                    self.fused_mod
+                        .p2p_barrier_2gpu(
+                            &self.stream,
+                            &launch_p2p_barrier,
+                            &mut self.scratch.ar_flag,
+                            peer.flag_ptr,
+                        )
+                        .map_err(|e| format!("layer {l} p2p_barrier(attn): {e}"))?;
+                }
                 if do_profile {
                     let _ = self.stream.synchronize();
                     t_ar += ts.elapsed().as_secs_f64() * 1000.0;
@@ -898,7 +1303,9 @@ impl GpuWorker {
                                 self.scratch.hidden_slots[slot].cu_deviceptr(),
                                 self.scratch.proj_out_bufs[0].cu_deviceptr(),
                                 peer.proj_out_ptrs[0],
-                                self.weights.layers[l].post_attention_layernorm.cu_deviceptr(),
+                                self.weights.layers[l]
+                                    .post_attention_layernorm
+                                    .cu_deviceptr(),
                                 self.scratch.norm_buf.cu_deviceptr(),
                                 m,
                                 h,
@@ -928,7 +1335,7 @@ impl GpuWorker {
                 }
             } else {
                 let ts = sync_t(&self.stream, do_profile);
-                if let Some(nccl) = self.nccl.as_mut() {
+                if let Some(nccl) = self.nccl.as_mut().filter(|_| !tiled) {
                     unsafe {
                         nccl.all_reduce_raw::<Bf16>(
                             self.scratch.proj_out_bufs[0].cu_deviceptr(),
@@ -1021,7 +1428,49 @@ impl GpuWorker {
 
             // 9. Down projection -> proj_out_bufs[1]
             let ts = sync_t(&self.stream, do_profile);
-            if use_gemv_dn {
+            let boundary = l + 1 == num_local && self.boundary != Boundary::Dma;
+            let custom = boundary && matches!(self.boundary, Boundary::Local | Boundary::Stream);
+            let emit = boundary && self.boundary == Boundary::Stream;
+            let args = if boundary {
+                let next = self.next_peer.as_ref().unwrap();
+                let mut a = crate::kernels::cuda_ffi::BoundaryArgs {
+                    x: self.scratch.swiglu_buf.cu_deviceptr(),
+                    w: self.weights.layers[l].down_proj.cu_deviceptr(),
+                    residual: self.scratch.hidden_slots[slot].cu_deviceptr(),
+                    partial: self.scratch.proj_out_bufs[1].cu_deviceptr(),
+                    out: next.hidden_slot_ptrs[slot],
+                    m: m as i32,
+                    n: h as i32,
+                    k: inter_local as i32,
+                    ..Default::default()
+                };
+                if let Some(peer) = self.tp2_peer {
+                    let (src, dst) = next.sibling.as_ref().unwrap();
+                    a.peer_partial = peer.proj_out_ptrs[1];
+                    a.peer_residual = src[slot];
+                    a.peer_out = dst[slot];
+                    a.arrivals = if self.placement.tp_rank == 0 {
+                        self.scratch.ar_flag.cu_deviceptr()
+                    } else {
+                        peer.flag_ptr
+                    } + 16;
+                }
+                a
+            } else {
+                Default::default()
+            };
+            if custom {
+                let mode = if emit {
+                    self.placement.tp_size as i32
+                } else {
+                    0
+                };
+                unsafe {
+                    self.cuda_lib.boundary(&self.stream, args, mode)?;
+                }
+            } else if tiled_down {
+                self.project_tiles(l, slot, m, tile, true, overlap_tiles)?;
+            } else if use_gemv_dn {
                 unsafe {
                     self.cuda_lib
                         .bf16_gemv_small_m(
@@ -1058,7 +1507,31 @@ impl GpuWorker {
             }
 
             // 10+11. TP AllReduce + Residual Add (fused with next layer's input_layernorm)
-            if let Some(peer) = self.tp4_peer.filter(|_| m <= 16) {
+            if emit || (boundary && self.boundary == Boundary::Push) {
+                // Last-arriving CTAs may have written either rank's output.
+                // Neither receiver can consume its slot until both ranks finish.
+                if let Some(peer) = self.tp2_peer {
+                    if let Some(fence) = self.fence.as_ref().filter(|f| f.active()) {
+                        fence.rendezvous(&self.stream)?;
+                    } else {
+                        self.fused_mod
+                            .p2p_barrier_2gpu(
+                                &self.stream,
+                                &launch_p2p_barrier,
+                                &mut self.scratch.ar_flag,
+                                peer.flag_ptr,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                if !emit {
+                    unsafe {
+                        self.cuda_lib.boundary(&self.stream, args, 3)?;
+                    }
+                }
+            } else if tiled_down && self.tp2_peer.is_some() {
+                // project_tiles already updated hidden and norm_buf.
+            } else if let Some(peer) = self.tp4_peer.filter(|_| m <= 16) {
                 let ps_bufs = self
                     .scratch
                     .pair_sum_bufs
@@ -1103,7 +1576,9 @@ impl GpuWorker {
                                 h,
                                 eps,
                             )
-                            .map_err(|e| format!("layer {l} tp4 p2p_add2_rmsnorm_vec8(next): {e}"))?;
+                            .map_err(|e| {
+                                format!("layer {l} tp4 p2p_add2_rmsnorm_vec8(next): {e}")
+                            })?;
                     }
                 } else {
                     let n_elems = (m * h) as u32;
@@ -1132,14 +1607,18 @@ impl GpuWorker {
                 }
             } else if let Some(peer) = self.tp2_peer {
                 let ts = sync_t(&self.stream, do_profile);
-                self.fused_mod
-                    .p2p_barrier_2gpu(
-                        &self.stream,
-                        &launch_p2p_barrier,
-                        &mut self.scratch.ar_flag,
-                        peer.flag_ptr,
-                    )
-                    .map_err(|e| format!("layer {l} p2p_barrier(mlp): {e}"))?;
+                if let Some(fence) = self.fence.as_ref().filter(|f| f.active()) {
+                    fence.rendezvous(&self.stream)?;
+                } else {
+                    self.fused_mod
+                        .p2p_barrier_2gpu(
+                            &self.stream,
+                            &launch_p2p_barrier,
+                            &mut self.scratch.ar_flag,
+                            peer.flag_ptr,
+                        )
+                        .map_err(|e| format!("layer {l} p2p_barrier(mlp): {e}"))?;
+                }
                 if do_profile {
                     let _ = self.stream.synchronize();
                     t_ar += ts.elapsed().as_secs_f64() * 1000.0;
@@ -1207,7 +1686,7 @@ impl GpuWorker {
                 }
             } else {
                 let ts = sync_t(&self.stream, do_profile);
-                if let Some(nccl) = self.nccl.as_mut() {
+                if let Some(nccl) = self.nccl.as_mut().filter(|_| !tiled_down) {
                     unsafe {
                         nccl.all_reduce_raw::<Bf16>(
                             self.scratch.proj_out_bufs[1].cu_deviceptr(),
@@ -1325,14 +1804,16 @@ impl GpuWorker {
                         )
                         .map_err(|e| format!("launch final rmsnorm: {e}"))?;
                 } else {
-                    unsafe {
-                        memcpy_htod_prefix(
-                            self.scratch.sample_indices.cu_deviceptr(),
-                            &self.host_meta[slot].sample_indices,
-                            &self.stream,
-                            false,
-                        )
-                        .map_err(|e| format!("htod sample_indices: {e}"))?;
+                    if !self.ring {
+                        unsafe {
+                            memcpy_htod_prefix(
+                                self.scratch.sample_indices.cu_deviceptr(),
+                                &self.host_meta[slot].sample_indices,
+                                &self.stream,
+                                false,
+                            )
+                            .map_err(|e| format!("htod sample_indices: {e}"))?;
+                        }
                     }
                     let launch_gather = self
                         .fused_mod
@@ -1429,24 +1910,51 @@ impl GpuWorker {
         step_id: usize,
         m: usize,
         sample_all_sequential: bool,
+        overlap: bool,
     ) -> Result<(), String> {
+        if let Some(trace) = &mut self.trace {
+            trace.mark(&self.stream, step_id, m, "compute_end")?;
+        }
         if let Some(peer) = self.next_peer.as_ref() {
-            let num_bytes = m * self.cfg.hidden_size * std::mem::size_of::<Bf16>();
-            unsafe {
-                memcpy_peer_async(
-                    peer.hidden_slot_ptrs[slot],
-                    &peer.ctx,
-                    self.scratch.hidden_slots[slot].cu_deviceptr(),
-                    &self.ctx,
-                    num_bytes,
-                    &self.stream,
-                )
-                .map_err(|e| format!("stage P2P copy: {e}"))?;
-            }
-            let ready_event = self
-                .stream
-                .record_event(None)
-                .map_err(|e| format!("record P2P event: {e}"))?;
+            let ready_event = if matches!(self.boundary, Boundary::Push | Boundary::Stream) {
+                self.stream.record_event(None).map_err(|e| e.to_string())?
+            } else {
+                let num_bytes = m * self.cfg.hidden_size * std::mem::size_of::<Bf16>();
+                // Only the hidden slot crosses streams. The coordinator holds it until
+                // every final-stage rank acknowledges this step, so the next slot can
+                // reuse compute scratch immediately without overwriting the DMA source.
+                let transfer = if let Some(copy) = self.copy_stream.as_ref().filter(|_| overlap) {
+                    let produced = self
+                        .stream
+                        .record_event(None)
+                        .map_err(|e| format!("record PP producer: {e}"))?;
+                    stream_wait_event_cross_ctx(copy, &produced)
+                        .map_err(|e| format!("wait PP producer: {e}"))?;
+                    copy
+                } else {
+                    &self.stream
+                };
+                if let Some(trace) = &mut self.trace {
+                    trace.mark(transfer, step_id, m, "copy_start")?;
+                }
+                unsafe {
+                    memcpy_peer_async(
+                        peer.hidden_slot_ptrs[slot],
+                        &peer.ctx,
+                        self.scratch.hidden_slots[slot].cu_deviceptr(),
+                        &self.ctx,
+                        num_bytes,
+                        transfer,
+                    )
+                    .map_err(|e| format!("stage P2P copy: {e}"))?;
+                }
+                if let Some(trace) = &mut self.trace {
+                    trace.mark(transfer, step_id, m, "copy_end")?;
+                }
+                transfer
+                    .record_event(None)
+                    .map_err(|e| format!("record P2P event: {e}"))?
+            };
 
             let handoff_meta = MicrobatchMeta {
                 slot,
@@ -1457,6 +1965,9 @@ impl GpuWorker {
                 seq_ids: self.host_meta[slot].seq_ids.clone(),
                 sample_indices: self.host_meta[slot].sample_indices.clone(),
                 sample_all_sequential,
+                overlap,
+                ring: self.ring,
+                boundary: self.boundary,
             };
             peer.handoff_tx
                 .send(StageHandoff {
@@ -1466,6 +1977,25 @@ impl GpuWorker {
                 .map_err(|_| "next stage handoff channel closed".to_string())?;
         } else {
             let n_sample = self.host_meta[slot].sample_indices.len();
+            if self.ring {
+                let output = self.copy_stream.as_ref().unwrap();
+                let produced = self.stream.record_event(None).map_err(|e| e.to_string())?;
+                stream_wait_event_cross_ctx(output, &produced).map_err(|e| e.to_string())?;
+                if let Some(t) = &mut self.trace {
+                    t.mark(output, step_id, m, "output_start")?;
+                }
+                self.drain.as_ref().unwrap().queue(
+                    output,
+                    &self.scratch,
+                    slot,
+                    step_id,
+                    n_sample,
+                )?;
+                if let Some(t) = &mut self.trace {
+                    t.mark(output, step_id, m, "output_end")?;
+                }
+                return Ok(());
+            }
             if n_sample > 0 {
                 let argmax_vals = self
                     .scratch

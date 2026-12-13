@@ -1,0 +1,10 @@
+mode,point,output,trial,schedule,seconds,tokens_per_s,mismatches_vs_baseline
+tp4-decode,128,32,1,original,8.681379,471.814,0
+tp4-decode,128,32,1,serial_tiles,13.137173,311.787,458
+tp4-decode,128,32,1,overlap_tiles,11.923484,343.524,458
+tp4-decode,128,32,2,overlap_tiles,11.937699,343.115,458
+tp4-decode,128,32,2,serial_tiles,13.175625,310.877,458
+tp4-decode,128,32,2,original,8.758236,467.674,0
+tp4-decode,128,32,3,original,8.761630,467.493,0
+tp4-decode,128,32,3,serial_tiles,13.212092,310.019,458
+tp4-decode,128,32,3,overlap_tiles,11.977414,341.977,458

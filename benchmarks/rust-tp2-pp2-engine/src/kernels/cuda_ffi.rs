@@ -77,7 +77,27 @@ type FnP2pPairSumVec8 = unsafe extern "C" fn(
     n_elems: c_int,
 ) -> c_int;
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BoundaryArgs {
+    pub x: u64,
+    pub w: u64,
+    pub residual: u64,
+    pub partial: u64,
+    pub out: u64,
+    pub peer_partial: u64,
+    pub peer_residual: u64,
+    pub peer_out: u64,
+    pub arrivals: u64,
+    pub m: c_int,
+    pub n: c_int,
+    pub k: c_int,
+}
+type BoundaryFn = unsafe extern "C" fn(*mut c_void, BoundaryArgs, c_int) -> c_int;
+type NativeAtomics = unsafe extern "C" fn(c_int, c_int) -> c_int;
 pub struct ChugCudaLib {
+    boundary: BoundaryFn,
+    native_atomics: NativeAtomics,
     _lib: Library,
     flash_attn_prefill: FnFlashAttnPrefill,
     flash_decode_gqa: FnFlashDecodeGqa,
@@ -93,11 +113,37 @@ unsafe impl Sync for ChugCudaLib {}
 static CHUG_CUDA_LIB: OnceLock<Result<ChugCudaLib, String>> = OnceLock::new();
 
 impl ChugCudaLib {
+    pub(crate) fn native_atomics(&self, device: i32, peer: i32) -> bool {
+        unsafe { (self.native_atomics)(device, peer) != 0 }
+    }
+
+    // All pointers must remain live on their respective devices through the
+    // stage fence. A TP2 pair must use the same grid and arrival array.
+    pub(crate) unsafe fn boundary(
+        &self,
+        stream: &CudaStream,
+        args: BoundaryArgs,
+        mode: i32,
+    ) -> Result<(), String> {
+        let rc = unsafe { (self.boundary)(stream.cu_stream() as *mut c_void, args, mode) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("boundary CUDA status {rc}"))
+        }
+    }
+
     pub fn load() -> Result<&'static Self, String> {
         let res = CHUG_CUDA_LIB.get_or_init(|| unsafe {
             let lib = Library::new("libchug_cuda.so")
                 .map_err(|e| format!("failed to load libchug_cuda.so: {e}"))?;
             Ok(ChugCudaLib {
+                boundary: *lib
+                    .get::<BoundaryFn>(b"chug_boundary\0")
+                    .map_err(|e| e.to_string())?,
+                native_atomics: *lib
+                    .get::<NativeAtomics>(b"chug_native_atomics\0")
+                    .map_err(|e| e.to_string())?,
                 flash_attn_prefill: *lib
                     .get::<FnFlashAttnPrefill>(b"chug_flash_attn_prefill_bf16_hd128\0")
                     .map_err(|e| e.to_string())?,

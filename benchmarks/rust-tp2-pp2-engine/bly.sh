@@ -33,9 +33,11 @@ cmd_build() {
   echo "==> Building chug-bench + CUDA C++ FlashAttention-2 kernels for $CHUG_ARCH..."
   mkdir -p "$DIST_DIR/bin" "$DIST_DIR/libs"
   run_in_container nvcc -shared -Xcompiler -fPIC -arch="$CHUG_ARCH" -O3 --use_fast_math --cudart=static \
-    /work/cuda/kernels.cu -o /work/.dist/libs/libchug_cuda.so
-  run_in_container cargo oxide build --arch "$CHUG_ARCH" -- --release --bin chug
-  cp -f "$CACHE_DIR/target-bench/release/chug" "$DIST_DIR/bin/chug"
+    -I/work/.dist/cutlass/cutlass_library/source/include /work/cuda/kernels.cu -o /work/.dist/libs/libchug_cuda.so
+  run_in_container cargo oxide build --arch "$CHUG_ARCH" -- --release --bins
+  for binary in chug paired overlap; do
+    cp -f "$CACHE_DIR/target-bench/release/$binary" "$DIST_DIR/bin/$binary"
+  done
   if [[ ! -f "$DIST_DIR/libs/libcublasLt.so.13" && -d "$REPO_ROOT/.bly-dist/libs" ]]; then
     cp -a "$REPO_ROOT/.bly-dist/libs/." "$DIST_DIR/libs/"
   fi
