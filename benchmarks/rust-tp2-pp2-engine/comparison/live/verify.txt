@@ -1,0 +1,12 @@
+=== Verify C=1 ===
+  expected: [16, 22, 24768, 220, 17, 18, 646, 387]
+  got     : [16, 22, 24768, 220, 17, 18, 646, 387]
+  ttft=94.12ms tpot=67.99ms (14.71 tok/s)
+=== Verify C=4 ===
+  req[0] match=true tokens=[16, 22, 24768, 220, 17, 18, 646, 387]
+  req[1] match=true tokens=[16, 22, 24768, 220, 17, 18, 646, 387]
+  req[2] match=true tokens=[16, 22, 24768, 220, 17, 18, 646, 387]
+  req[3] match=true tokens=[16, 22, 24768, 220, 17, 18, 646, 387]
+  decoded : "17 × 23 can be"
+=== Mixed batch matches isolated requests ===
+=== VERIFICATION PASSED (exact greedy token match) ===

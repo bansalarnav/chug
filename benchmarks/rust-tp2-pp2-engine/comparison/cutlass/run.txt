@@ -1,0 +1,71 @@
+[chug] stage 0 (gpu 0): weights=15.26 GiB, kv=2.50 GiB, scratch=0.09 GiB
+[chug] stage 1 (gpu 2): weights=15.26 GiB, kv=2.50 GiB, scratch=0.13 GiB
+[chug] autotuned 64 cuBLASLt BF16 plans in 1.14s
+[chug] loaded qwen3 (TP2+PP2 (devices=[0, 1, 2, 3]), 64 layers, p2p_pairs=12) in 15.96s
+calibration took 23.54s
+tune,512,false,dma,374.7219,true
+tune,512,false,cut-local,376.9160,false
+tune,512,false,cut-peer,375.5499,false
+tune,8,true,dma,59.1179,true
+tune,8,true,cut-local,59.4066,false
+tune,8,true,cut-peer,59.1070,false
+tune,48,true,dma,63.0826,true
+tune,48,true,cut-local,66.5473,false
+tune,48,true,cut-peer,65.6500,false
+tune,128,true,dma,81.7517,false
+tune,128,true,cut-local,77.7922,false
+tune,128,true,cut-peer,77.6342,true
+c=16 rep=0 dma 202.74
+c=16 rep=0 cut-local 201.57
+c=16 rep=0 cut-peer 202.21
+c=16 rep=0 cut-local-decode 201.70
+c=16 rep=0 cut-decode 202.26
+c=16 rep=0 cut-auto 202.24
+c=16 rep=1 cut-peer 201.99
+c=16 rep=1 cut-local-decode 201.20
+c=16 rep=1 cut-decode 201.77
+c=16 rep=1 cut-auto 201.54
+c=16 rep=1 dma 201.47
+c=16 rep=1 cut-local 200.21
+c=16 rep=2 cut-decode 201.13
+c=16 rep=2 cut-auto 200.96
+c=16 rep=2 dma 200.80
+c=16 rep=2 cut-local 199.63
+c=16 rep=2 cut-peer 200.40
+c=16 rep=2 cut-local-decode 199.75
+c=96 rep=0 dma 567.25
+c=96 rep=0 cut-local 549.65
+c=96 rep=0 cut-peer 551.66
+c=96 rep=0 cut-local-decode 549.21
+c=96 rep=0 cut-decode 551.44
+c=96 rep=0 cut-auto 562.41
+c=96 rep=1 cut-peer 548.00
+c=96 rep=1 cut-local-decode 546.59
+c=96 rep=1 cut-decode 548.78
+c=96 rep=1 cut-auto 560.23
+c=96 rep=1 dma 559.66
+c=96 rep=1 cut-local 542.56
+c=96 rep=2 cut-decode 547.07
+c=96 rep=2 cut-auto 558.70
+c=96 rep=2 dma 557.88
+c=96 rep=2 cut-local 540.29
+c=96 rep=2 cut-peer 542.96
+c=96 rep=2 cut-local-decode 542.03
+c=256 rep=0 dma 686.36
+c=256 rep=0 cut-local 686.86
+c=256 rep=0 cut-peer 686.21
+c=256 rep=0 cut-local-decode 689.71
+c=256 rep=0 cut-decode 688.57
+c=256 rep=0 cut-auto 688.64
+c=256 rep=1 cut-peer 684.72
+c=256 rep=1 cut-local-decode 687.16
+c=256 rep=1 cut-decode 687.18
+c=256 rep=1 cut-auto 687.08
+c=256 rep=1 dma 681.83
+c=256 rep=1 cut-local 682.41
+c=256 rep=2 cut-decode 685.96
+c=256 rep=2 cut-auto 686.07
+c=256 rep=2 dma 680.49
+c=256 rep=2 cut-local 680.74
+c=256 rep=2 cut-peer 681.00
+c=256 rep=2 cut-local-decode 684.93

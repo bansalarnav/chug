@@ -1,0 +1,5 @@
+load,rep,refill,tok_s,elapsed_ms,ttft50_ms,ttft95_ms,latency50_ms,latency95_ms,admitted,replacements,mean_rows,max_rows,diff_cohort
+mixed,0,false,128.382,4112.711,982.970,2188.984,1634.906,3852.642,48,32,5.58,14,0
+mixed,0,true,128.519,4108.348,984.426,2186.278,1630.493,3848.422,48,32,5.58,14,0
+staggered,0,false,128.120,4121.133,410.362,1053.818,912.040,3149.517,48,32,5.65,14,0
+staggered,0,true,127.557,4139.327,415.775,1069.127,925.369,3167.432,48,32,5.65,14,0

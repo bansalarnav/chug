@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font:14px system-ui;color:var(--foreground,#193647);margin:0;font-variant-numeric:tabular-nums}
+main{max-width:900px;margin:auto;padding:8px}header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+small,footer{font:12px/1.5 system-ui;color:var(--muted-foreground,#597084)}select{background:var(--card,#fff);color:inherit;font:inherit;border:1px solid var(--border,#ccd8dc);padding:3px;border-radius:5px}
+.row{display:grid;grid-template-columns:minmax(100px,150px) 1fr 59px 55px;align-items:center;gap:5px;font-size:12px;margin:6px 0}
+.row b,.row span{text-align:right}.track{height:12px;background:var(--muted,#e8eef1);border-radius:3px;overflow:hidden}
+i{display:block;height:100%;border-radius:3px}
+section{border-top:1px solid var(--border,#ccd8dc);margin-top:12px;padding-top:10px}
+h4{font-size:12px;margin:8px 0 4px}
+</style>
+<main>
+<header><strong>TP2 + PP2 · end-to-end inference</strong><div><select aria-label="Concurrent requests" id="c"><option>16</option><option>96</option><option selected>256</option></select> requests</div></header>
+<header style="margin:7px 0"><small>128 input · 32 generated tokens per request</small>
+<select id="metric" aria-label="Inference metric"><option value="tok_s">Output tokens/s</option><option value="tpot50_ms">Median time per token · ms</option><option value="ttft50_ms">Median first token · ms</option></select></header>
+<div id="e"></div>
+<small>Decode only keeps the original prefill. Hover for throughput ranges. <span id="diff"></span></small>
+<section>
+<header><strong>Single projection · microseconds, lower is better</strong><div><select id="m" aria-label="Rows per GEMM"></select> rows</div></header>
+<div id="s"></div>
+<small>One GPU computes. Peer writes also send results over NVLink. These times exclude reduction and normalization.</small>
+</section>
+<section><footer>Qwen3-32B BF16 · 4 × RTX A4500 · medians of 3 trials. Percentages compare with the gray baseline in each group.</footer></section>
+</main>
+<script>
+const engine=ENGINE_DATA,shapes=SHAPE_DATA,$=id=>document.getElementById(id)
+const labels=['Original','CUTLASS local','CUTLASS peer','Local · decode only','Peer · decode only','Auto']
+const colors=['#8596a8','#5485c0','#0e9e88','#5485c0','#0e9e88','#9565bf']
+function bars(values,names,notes=[]){
+ const top=Math.max(...values)
+ return values.map((v,i)=>{
+ let d=100*(v/values[0]-1)
+ return '<div class="row" title="'+(notes[i]||'')+'"><div>'+names[i]+'</div><div class="track"><i style="width:'+100*v/top+'%;background:'+colors[i]+'"></i></div><b>'+v.toFixed(1)+'</b><span>'+(i?(d>0?'+':'')+d.toFixed(1)+'%':'—')+'</span></div>'
+ }).join('')
+}
+for(let m of new Set(shapes.map(r=>r.m))) $('m').add(new Option(m,m))
+function draw(){
+ const data=engine.filter(r=>r.requests===$('c').value)
+ $('e').innerHTML=bars(data.map(r=>r[$('metric').value]),labels,data.map(r=>r.low+'–'+r.high+' tok/s · up to '+r.diff_base+' / '+r.requests*32+' token positions differ from original'))
+ $('diff').textContent='Auto differs from original at '+data[5].diff_base+' of '+data[5].requests*32+' output positions.'
+ $('s').innerHTML=shapes.filter(r=>r.m===$('m').value).map(r=>'<h4>'+(r.k==='4096'?'Attention output':'MLP down')+' · K = '+r.k+'</h4>'+bars([+r.lt_us,+r.local_us,+r.peer_us],['cuBLASLt','CUTLASS local','CUTLASS peer'])).join('')
+}
+$('c').onchange=()=>{$('m').value=String(+$('c').value/2);draw()}
+$('m').onchange=$('metric').onchange=draw
+$('c').onchange()
+</script>

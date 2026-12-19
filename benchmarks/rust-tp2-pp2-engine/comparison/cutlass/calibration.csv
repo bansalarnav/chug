@@ -1,0 +1,13 @@
+record,rows,decode,mode,ms,selected
+tune,512,false,dma,374.7219,true
+tune,512,false,cut-local,376.9160,false
+tune,512,false,cut-peer,375.5499,false
+tune,8,true,dma,59.1179,true
+tune,8,true,cut-local,59.4066,false
+tune,8,true,cut-peer,59.1070,false
+tune,48,true,dma,63.0826,true
+tune,48,true,cut-local,66.5473,false
+tune,48,true,cut-peer,65.6500,false
+tune,128,true,dma,81.7517,false
+tune,128,true,cut-local,77.7922,false
+tune,128,true,cut-peer,77.6342,true

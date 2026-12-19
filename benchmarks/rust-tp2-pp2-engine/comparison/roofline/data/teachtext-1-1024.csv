@@ -1,0 +1,10 @@
+tp,pp,chunk,c,prompt,output,input_tokens,reference,mode,positions,free_diff,free_requests,fixed_diff,fixed_requests,first_diff
+1,4,1024,37,167,41,3719,base,base,1517,0,0,0,0,0
+1,4,1024,37,167,41,3719,base,packed+staged+prefetch,1517,0,0,0,0,0
+1,4,1024,37,167,41,3719,base,packed+staged+prefetch+split-head,1517,0,0,0,0,0
+1,4,1024,85,311,31,15833,base,base,2635,0,0,0,0,0
+1,4,1024,85,311,31,15833,base,packed+staged+prefetch,2635,0,0,0,0,0
+1,4,1024,85,311,31,15833,base,packed+staged+prefetch+split-head,2635,0,0,0,0,0
+1,4,1024,113,287,23,19699,base,base,2599,0,0,0,0,0
+1,4,1024,113,287,23,19699,base,packed+staged+prefetch,2599,0,0,0,0,0
+1,4,1024,113,287,23,19699,base,packed+staged+prefetch+split-head,2599,0,0,0,0,0
