@@ -143,6 +143,57 @@ or attention implementation should not require redesigning a model adapter.
 Pin and validate toolchains on the actual A4500 hardware. Avoid making progress
 depend on experimental compiler support or newer-GPU-only instructions.
 
+### Execution choices are parameters, not constants
+
+The engine should not hard-code scheduling and parallelism choices that the
+right answer depends on. In particular, keep these independently controllable:
+
+- Compute batch size: how many requests share each read of the weights.
+- Communication tile size: how much of an output must be ready before it is
+  sent to the next TP rank or pipeline stage.
+- Pipeline depth: how many independent batches are in flight, and their buffers.
+- Prefill chunk size and the prefill/decode mix.
+- Stream count, KV cache allocation, layer-to-stage split, and TP/PP layout.
+
+The first Rust pipeline experiments coupled the first three: four pipeline
+slots at fixed concurrency meant smaller GEMMs and more weight traffic, so
+throughput fell even though both stages were busy 99.94% of steady decode.
+Keeping 48 rows per slot and raising concurrency (2 × 48 at C=96 versus 4 × 48
+at C=192) recovered that loss, but the two runs differ in concurrency, so they
+do not isolate the scheduling benefit. Measure deeper pipelines at matched
+concurrency before drawing conclusions.
+
+Directions worth testing, in rough order of cost:
+
+1. Raise concurrency while holding per-slot batch size, up to the KV-cache
+   limit, and find where throughput peaks for each layout.
+2. Split communication from compute granularity: a large GEMM that publishes
+   finished output tiles so transfers start before the whole GEMM ends. This
+   likely needs custom GEMM kernels with explicit tile-level synchronization.
+3. Apply the same overlap to TP reductions, which happen about twice per layer
+   (about 128 times per forward pass in TP2) rather than once per stage boundary.
+
+Longer term, the engine should choose these values itself, on three timescales:
+
+- At startup, profile the hardware and model: link bandwidths, per-shape GEMM
+  costs, communication costs, KV capacity, and candidate layouts and splits.
+- At runtime, pick among precompiled execution plans (keeping kernels
+  specialized and CUDA graphs replayable) to suit the current load: batch size,
+  tile size, pipeline depth, prefill chunking, prefill/decode ratio.
+- From feedback, update the cost model with measured timings, optimizing for a
+  stated goal: throughput, TTFT, inter-token latency, throughput under a latency
+  bound, or energy per token.
+
+Changing weight placement (for example TP4 to PP4) is expensive, so layout
+changes belong on a slow timescale, if they happen during serving at all. The
+expectation that different workloads favor different layouts (TP4 for a single
+interactive user, TP2 / PP2 for moderate concurrency, PP4 for large offline
+batches) is a hypothesis for the profiler to test, not a design input.
+
+Build the tunable parameters into the scheduler and kernel interfaces first.
+Automatic selection comes after hand-tuned plans have shown which parameters
+matter.
+
 ## Existing evidence and references
 
 The Rust executable is currently a skeleton. Significant benchmark and reference
@@ -212,8 +263,10 @@ TTFT, decode speed, prompt processing, and peak per-GPU memory use.
 
 Add a thin HTTP interface, multiple sessions, memory admission, and continuous
 batching. Develop pipeline microbatch scheduling and chunked prefill as explicit
-policies. Introduce a cache allocator that can support batching and later prefix
-reuse without exposing allocation details to callers.
+policies, with batch size, communication tile size, and pipeline depth as
+separate parameters (see "Execution choices are parameters, not constants").
+Introduce a cache allocator that can support batching and later prefix reuse
+without exposing allocation details to callers.
 
 Done when mixed-length workloads, cancellation, overload, and recovery behave
 predictably. Compare latency and throughput at matched precision and memory

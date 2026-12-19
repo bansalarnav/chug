@@ -199,7 +199,6 @@ pub struct CublasHandle {
 unsafe impl Send for CublasHandle {}
 
 impl CublasHandle {
-            // 1. Block-wide dot product: sum_{d = 0..head_dim} (q_d * k_d)
     /// Creates a new cuBLAS handle on `ctx`.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, CublasError> {
         let lib = CublasLib::load()?;

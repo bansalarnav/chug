@@ -5,7 +5,7 @@ use cuda_device::cuda_module;
 pub mod gpu {
 
     use cuda_device::{
-        DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+        kernel, launch_bounds, launch_contract, thread, warp, DisjointSlice, SharedArray,
     };
 
     use crate::dtype::FloatElem;
@@ -125,3 +125,4 @@ pub mod gpu {
         }
     }
 }
+
