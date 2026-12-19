@@ -19,6 +19,9 @@ pub struct StageKvCache {
     pub v: Vec<DeviceBuffer<Bf16>>,
     pub max_seqs: usize,
     pub max_seq_len: usize,
+    /// Distance in tokens between successive sequence identifiers.
+    /// A unit stride means identifiers are absolute base offsets.
+    pub(crate) seq_stride: usize,
     pub n_kv_local: usize,
     pub head_dim: usize,
     pub total_bytes: usize,
@@ -32,10 +35,24 @@ impl StageKvCache {
         max_seq_len: usize,
         stream: &Arc<CudaStream>,
     ) -> Result<Self, String> {
-        let num_local_layers = placement.layer_end - placement.layer_start;
+        Self::with_budget(cfg, placement, max_seqs, max_seq_len, None, stream)
+    }
+
+    pub(crate) fn with_budget(
+        cfg:&ModelConfig,
+        placement:&WorkerPlacement,
+        max_seqs:usize,
+        max_seq_len:usize,
+        tokens:Option<usize>,
+        stream:&Arc<CudaStream>,
+    )->Result<Self,String> {
+        let num_local_layers = placement.total_local_layers();
         let n_kv_local = cfg.num_key_value_heads / placement.tp_size;
         let hd = cfg.head_dim;
-        let elems_per_layer = max_seqs * max_seq_len * n_kv_local * hd;
+        let capacity = tokens.or_else(||max_seqs.checked_mul(max_seq_len))
+            .ok_or("KV token capacity overflow")?;
+        let elems_per_layer = capacity.checked_mul(n_kv_local)
+            .and_then(|n|n.checked_mul(hd)).ok_or("KV element count overflow")?;
 
         let mut k = Vec::with_capacity(num_local_layers);
         let mut v = Vec::with_capacity(num_local_layers);
@@ -56,6 +73,7 @@ impl StageKvCache {
             v,
             max_seqs,
             max_seq_len,
+            seq_stride: if tokens.is_some() {1} else {max_seq_len},
             n_kv_local,
             head_dim: hd,
             total_bytes,
@@ -73,8 +91,10 @@ pub struct ScratchBuffers {
     /// Double-buffered projection output `[max_batch_tokens, hidden_size]`
     /// (index 0 = attn o_proj, index 1 = mlp down_proj) for lockstep P2P all-reduce.
     pub proj_out_bufs: [DeviceBuffer<Bf16>; 2],
-    /// Double-buffered NVLink pair-sum buffer `[max_batch_tokens, hidden_size]` for hierarchical TP4 P2P all-reduce.
+    /// Double-buffered NVLink pair-sum buffer `[max_batch_tokens, hidden_size]` for hierarchical TP4 or incoming TP2 CUTLASS tiles.
     pub pair_sum_bufs: Option<[DeviceBuffer<Bf16>; 2]>,
+    /// Double-buffered PCIe DMA receive buffer `[max_batch_tokens, hidden_size]` for zero-SM overlapped TP4 DMA all-reduce.
+    pub pcie_recv_bufs: Option<[DeviceBuffer<Bf16>; 2]>,
     /// Dedicated partial embedding buffer `[max_batch_tokens, hidden_size]` for P2P embed reduce.
     pub embed_buf: DeviceBuffer<Bf16>,
     /// Monotonic 4-element device flag `[nv_arr, nv_cnt, pcie_arr, pcie_cnt]` for P2P barriers.
@@ -138,15 +158,27 @@ impl ScratchBuffers {
             .map_err(|e| format!("scratch proj_out0: {e}"))?;
         let proj_out1 = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
             .map_err(|e| format!("scratch proj_out1: {e}"))?;
-        let (pair_sum_bufs, pair_sum_bytes) = if placement.tp_size == 4 {
+        let (pair_sum_bufs, pcie_recv_bufs, pair_sum_bytes) = if placement.tp_size == 4
+            || (placement.tp_size == 2 && std::env::var_os("CHUG_CUTLASS_PLAN").is_some())
+        {
             let ps0 = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
                 .map_err(|e| format!("scratch pair_sum0: {e}"))?;
             let ps1 = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
                 .map_err(|e| format!("scratch pair_sum1: {e}"))?;
-            let b = ps0.num_bytes() + ps1.num_bytes();
-            (Some([ps0, ps1]), b)
+            let (pr, pr_b) = if placement.tp_size == 4 {
+                let pr0 = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
+                    .map_err(|e| format!("scratch pcie_recv0: {e}"))?;
+                let pr1 = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
+                    .map_err(|e| format!("scratch pcie_recv1: {e}"))?;
+                let pb = pr0.num_bytes() + pr1.num_bytes();
+                (Some([pr0, pr1]), pb)
+            } else {
+                (None, 0)
+            };
+            let b = ps0.num_bytes() + ps1.num_bytes() + pr_b;
+            (Some([ps0, ps1]), pr, b)
         } else {
-            (None, 0)
+            (None, None, 0)
         };
         let embed_buf = DeviceBuffer::<Bf16>::zeroed(stream, max_batch_tokens * h)
             .map_err(|e| format!("scratch embed_buf: {e}"))?;
@@ -210,6 +242,7 @@ impl ScratchBuffers {
             attn_out_buf,
             proj_out_bufs: [proj_out0, proj_out1],
             pair_sum_bufs,
+            pcie_recv_bufs,
             embed_buf,
             ar_flag,
             gate_up_buf,

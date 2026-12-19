@@ -26,8 +26,22 @@ pub struct WorkerPlacement {
     pub tp_size: usize,
     pub layer_start: usize,
     pub layer_end: usize,
+    /// Disjoint global layer ranges assigned to this physical stage across virtual stages (`V >= 1`).
+    pub layer_ranges: Vec<(usize, usize)>,
+    /// Local index ranges into `weights.layers` / `kv.k` for each virtual stage `0..v_stages`.
+    pub vstage_local_ranges: Vec<(usize, usize)>,
     pub is_first_stage: bool,
     pub is_last_stage: bool,
+}
+
+impl WorkerPlacement {
+    pub fn v_stages(&self) -> usize {
+        self.vstage_local_ranges.len().max(1)
+    }
+
+    pub fn total_local_layers(&self) -> usize {
+        self.layer_ranges.iter().map(|(s, e)| e - s).sum()
+    }
 }
 
 impl ParallelConfig {
@@ -68,9 +82,39 @@ impl ParallelConfig {
     }
 
     pub fn placements(&self, num_layers: usize) -> Vec<WorkerPlacement> {
+        self.placements_interleaved(num_layers, 1)
+    }
+
+    pub fn placements_interleaved(&self, num_layers: usize, v_stages: usize) -> Vec<WorkerPlacement> {
+        let v_stages = v_stages.max(1);
+        let total_v = self.pp_size * v_stages;
+        let base = num_layers / total_v;
+        let rem = num_layers % total_v;
+
+        let mut per_stage_ranges: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(v_stages); self.pp_size];
+        let mut offset = 0usize;
+        for vs in 0..total_v {
+            let count = base + usize::from(vs < rem);
+            let pp_rank = vs % self.pp_size;
+            per_stage_ranges[pp_rank].push((offset, offset + count));
+            offset += count;
+        }
+
         let mut out = Vec::with_capacity(self.world_size());
         for pp_rank in 0..self.pp_size {
-            let (layer_start, layer_end) = self.layer_range(pp_rank, num_layers);
+            let layer_ranges = per_stage_ranges[pp_rank].clone();
+            let mut local_off = 0usize;
+            let mut vstage_local_ranges = Vec::with_capacity(layer_ranges.len());
+            for &(s, e) in &layer_ranges {
+                let len = e - s;
+                vstage_local_ranges.push((local_off, local_off + len));
+                local_off += len;
+            }
+            let (layer_start, layer_end) = if layer_ranges.len() == 1 {
+                layer_ranges[0]
+            } else {
+                (0, local_off)
+            };
             for tp_rank in 0..self.tp_size {
                 let global_rank = pp_rank * self.tp_size + tp_rank;
                 out.push(WorkerPlacement {
@@ -82,6 +126,8 @@ impl ParallelConfig {
                     tp_size: self.tp_size,
                     layer_start,
                     layer_end,
+                    layer_ranges: layer_ranges.clone(),
+                    vstage_local_ranges: vstage_local_ranges.clone(),
                     is_first_stage: pp_rank == 0,
                     is_last_stage: pp_rank + 1 == self.pp_size,
                 });

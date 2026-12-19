@@ -24,3 +24,11 @@ path = "comparison/paired.rs"
 [[bin]]
 name = "overlap"
 path = "comparison/overlap.rs"
+
+[[bin]]
+name = "live"
+path = "comparison/live.rs"
+
+[[bin]]
+name = "roof"
+path = "comparison/roofline/driver.rs"

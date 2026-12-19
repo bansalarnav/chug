@@ -89,7 +89,7 @@ template<int mode> __global__ void project(Args a) {
             }
         }
     }
-    if constexpr(mode==2) {
+    if constexpr(mode==2 || mode==4) {
         // The second arrival owns both outputs. No spinning CTA and no
         // cross-device scheduling dependency. A post-GEMM rendezvous protects
         // slot consumption and counter reuse. Requires NVLink native atomics.
@@ -106,8 +106,18 @@ template<int mode> __global__ void project(Args a) {
                 int r=blockIdx.y*64+p/64;
                 if(r<a.m) {
                     int idx=r*a.n+blockIdx.x*64+p%64;
+                    if constexpr(mode==4) {
+                        // Preserve the pre-rounding FP32 sums for RMSNorm.
+                        #pragma unroll
+                        for(int j=idx;j<idx+2;++j) {
+                            float l=float(a.partial[j]), p=float(a.peer_partial[j]);
+                            reinterpret_cast<float*>(a.out)[j]=float(a.residual[j])+l+p;
+                            reinterpret_cast<float*>(a.peer_out)[j]=float(a.peer_residual[j])+p+l;
+                        }
+                    } else {
                     reinterpret_cast<uint32_t*>(a.out)[idx/2]=sum2(a.residual+idx,a.partial+idx,a.peer_partial+idx);
                     reinterpret_cast<uint32_t*>(a.peer_out)[idx/2]=sum2(a.peer_residual+idx,a.peer_partial+idx,a.partial+idx);
+                    }
                 }
             }
         }
@@ -152,6 +162,7 @@ extern "C" int chug_boundary(cudaStream_t stream, boundary::Args a, int mode) {
         dim3 grid(a.n/64,(a.m+63)/64);
         if(mode==0) boundary::project<0><<<grid,128,0,stream>>>(a);
         else if(mode==1) boundary::project<1><<<grid,128,0,stream>>>(a);
+        else if(mode==4) boundary::project<4><<<grid,128,0,stream>>>(a);
         else boundary::project<2><<<grid,128,0,stream>>>(a);
     }
     return cudaGetLastError();

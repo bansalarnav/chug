@@ -35,7 +35,7 @@ cmd_build() {
   run_in_container nvcc -shared -Xcompiler -fPIC -arch="$CHUG_ARCH" -O3 --use_fast_math --cudart=static \
     -I/work/.dist/cutlass/cutlass_library/source/include /work/cuda/kernels.cu -o /work/.dist/libs/libchug_cuda.so
   run_in_container cargo oxide build --arch "$CHUG_ARCH" -- --release --bins
-  for binary in chug paired overlap; do
+  for binary in chug paired overlap live roof; do
     cp -f "$CACHE_DIR/target-bench/release/$binary" "$DIST_DIR/bin/$binary"
   done
   if [[ ! -f "$DIST_DIR/libs/libcublasLt.so.13" && -d "$REPO_ROOT/.bly-dist/libs" ]]; then

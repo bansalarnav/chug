@@ -32,6 +32,8 @@ pub struct LayerWeights {
 pub struct StageWeights {
     /// Vocab-sharded embedding table on stage 0 (`[vocab_shard, hidden_size]`).
     pub embed_tokens: Option<DeviceBuffer<Bf16>>,
+    /// A shared unsharded lookup table when input embeddings reside on CPU.
+    pub(crate) host_embed: Option<Arc<Vec<Bf16>>>,
     pub vocab_start: usize,
     pub vocab_end: usize,
     pub layers: Vec<LayerWeights>,
@@ -39,6 +41,9 @@ pub struct StageWeights {
     pub final_norm: Option<DeviceBuffer<Bf16>>,
     /// Vocab-sharded LM head on last stage (`[vocab_shard, hidden_size]`).
     pub lm_head: Option<DeviceBuffer<Bf16>>,
+    /// Optional second shard. Stored on the preceding PP stage and held
+    /// alive by both the model and the last stage's auxiliary stream.
+    pub(crate) helper_lm: Option<Arc<DeviceBuffer<Bf16>>>,
     pub total_bytes: usize,
 }
 
@@ -48,6 +53,18 @@ impl StageWeights {
         cfg: &ModelConfig,
         placement: &WorkerPlacement,
         stream: &Arc<CudaStream>,
+    ) -> Result<Self, String> {
+        Self::load_with_embedding(store, cfg, placement, stream, None, true, false)
+    }
+
+    pub(crate) fn load_with_embedding(
+        store: &SafetensorsStore,
+        cfg: &ModelConfig,
+        placement: &WorkerPlacement,
+        stream: &Arc<CudaStream>,
+        host_embed: Option<Arc<Vec<Bf16>>>,
+        device_embed: bool,
+        sharded_head: bool,
     ) -> Result<Self, String> {
         cfg.validate_tp(placement.tp_size)?;
         let (vocab_start, vocab_end) =
@@ -60,7 +77,7 @@ impl StageWeights {
 
         let mut total_bytes = 0usize;
 
-        let embed_tokens = if placement.is_first_stage {
+        let embed_tokens = if placement.is_first_stage && device_embed {
             let data =
                 store.read_bf16_rows("model.embed_tokens.weight", vocab_start, vocab_end)?;
             let buf = DeviceBuffer::from_host(stream, &data)
@@ -71,8 +88,9 @@ impl StageWeights {
             None
         };
 
-        let mut layers = Vec::with_capacity(placement.layer_end - placement.layer_start);
-        for layer_idx in placement.layer_start..placement.layer_end {
+        let mut layers = Vec::with_capacity(placement.total_local_layers());
+        for &(range_start, range_end) in &placement.layer_ranges {
+            for layer_idx in range_start..range_end {
             let p = format!("model.layers.{layer_idx}");
 
             let in_norm = store.read_bf16(&format!("{p}.input_layernorm.weight"))?;
@@ -182,10 +200,10 @@ impl StageWeights {
                 gate_up_weight,
                 down_proj,
             });
+            }
         }
 
-        let (final_norm, lm_head) = if placement.is_last_stage {
-            let norm_host = store.read_bf16("model.norm.weight")?;
+        let load_head = |start, end| -> Result<DeviceBuffer<Bf16>, String> {
             let lm_name = if store.contains("lm_head.weight") {
                 "lm_head.weight"
             } else if cfg.tie_word_embeddings {
@@ -193,11 +211,26 @@ impl StageWeights {
             } else {
                 return Err("checkpoint has no lm_head.weight and tie_word_embeddings=false".into());
             };
-            let lm_host = store.read_bf16_rows(lm_name, vocab_start, vocab_end)?;
+            let lm_host = store.read_bf16_rows(lm_name, start, end)?;
+            if lm_host.len() != (end-start)*cfg.hidden_size {
+                return Err("output weight shape disagrees with model config".into());
+            }
+            DeviceBuffer::from_host(stream, &lm_host)
+                .map_err(|e| format!("upload lm_head: {e}"))
+        };
+        let split = vocab_end - (vocab_end - vocab_start)/2;
+        let helper_lm = if sharded_head && placement.pp_rank+2==placement.pp_size {
+            let part = load_head(split, vocab_end)?;
+            total_bytes += part.num_bytes();
+            Some(Arc::new(part))
+        } else {
+            None
+        };
+        let (final_norm, lm_head) = if placement.is_last_stage {
+            let norm_host = store.read_bf16("model.norm.weight")?;
             let fn_buf = DeviceBuffer::from_host(stream, &norm_host)
                 .map_err(|e| format!("upload final_norm: {e}"))?;
-            let lm_buf = DeviceBuffer::from_host(stream, &lm_host)
-                .map_err(|e| format!("upload lm_head: {e}"))?;
+            let lm_buf = load_head(vocab_start, if sharded_head { split } else { vocab_end })?;
             total_bytes += fn_buf.num_bytes() + lm_buf.num_bytes();
             (Some(fn_buf), Some(lm_buf))
         } else {
@@ -206,11 +239,13 @@ impl StageWeights {
 
         Ok(Self {
             embed_tokens,
+            host_embed,
             vocab_start,
             vocab_end,
             layers,
             final_norm,
             lm_head,
+            helper_lm,
             total_bytes,
         })
     }

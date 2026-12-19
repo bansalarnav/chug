@@ -10,6 +10,7 @@ use tokenizers::Tokenizer;
 struct CliArgs {
     mode: String,
     model_dir: PathBuf,
+    draft_model_dir: PathBuf,
     tp_size: usize,
     pp_size: usize,
     devices: Vec<i32>,
@@ -32,6 +33,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     let mode = args[0].clone();
     let mut model_dir = PathBuf::from("/dev/shm/arnavb9-qwen3-32b");
+    let mut draft_model_dir = PathBuf::from("/tmp/arnavb9-qwen3-0.6b");
     let mut tp_size = 2usize;
     let mut pp_size = 2usize;
     let mut devices: Option<Vec<i32>> = None;
@@ -57,6 +59,7 @@ fn parse_args() -> Result<CliArgs, String> {
         };
         match flag {
             "--model" => model_dir = PathBuf::from(next(&mut i)?),
+            "--draft-model" => draft_model_dir = PathBuf::from(next(&mut i)?),
             "--tp" => tp_size = next(&mut i)?.parse().map_err(|e| format!("--tp: {e}"))?,
             "--pp" => pp_size = next(&mut i)?.parse().map_err(|e| format!("--pp: {e}"))?,
             "--devices" => {
@@ -124,6 +127,7 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(CliArgs {
         mode,
         model_dir,
+        draft_model_dir,
         tp_size,
         pp_size,
         devices,
@@ -655,6 +659,289 @@ fn main() -> Result<(), Box<dyn Error>> {
                     med_e2e,
                     (len as f64) / med_e2e
                 );
+            }
+        }
+        "spec-bench" => {
+            let max_seqs = if args.max_seqs > 0 { args.max_seqs } else { 2 };
+            let max_seq_len = if args.max_seq_len > 0 {
+                args.max_seq_len
+            } else {
+                2048
+            };
+            let mut engine = PipelineEngine::load(
+                &args.model_dir,
+                parallel.clone(),
+                max_seqs,
+                max_seq_len,
+                args.max_batch_tokens,
+            )?;
+
+            // 1. Speculative verification roofline: step latency vs verified token count k
+            let roof_prompt: Vec<u32> = (0..128).map(|t| 1000 + ((t * 17) % 30000) as u32).collect();
+            let k_values = [1usize, 2, 4, 8, 16, 32];
+            let roof = engine.spec_verify_roofline(&roof_prompt, &k_values, 12)?;
+            println!("=== Speculative C=1 Verification Roofline ({parallel}) ===");
+            println!("k,step_ms,ms_per_tok_full_accept,tok_s_full_accept,overhead_vs_k1_pct");
+            let base_ms = roof[0].1;
+            for (k, ms) in &roof {
+                let per_tok = ms / (*k as f64);
+                let tok_s = 1000.0 / per_tok;
+                let ovh = (ms / base_ms - 1.0) * 100.0;
+                println!("{k},{ms:.2},{per_tok:.2},{tok_s:.2},{ovh:+.1}%");
+            }
+
+            // 2. Real end-to-end lossless prompt-lookup (n-gram) speculative decoding on a code-edit prompt
+            let tok = Tokenizer::from_file(args.model_dir.join("tokenizer.json"))
+                .map_err(|e| format!("tokenizer: {e}"))?;
+            let code_prompt = "<|im_start|>user\nRefactor this Rust function to return Result<usize, String> instead of panicking, keeping the same variable names and structure:\n```rust\npub fn parse_stage_counts(spec: &str, pp_size: usize, total_layers: usize) -> Vec<usize> {\n    let counts: Vec<usize> = spec\n        .split(',')\n        .map(|s| s.trim().parse::<usize>().unwrap())\n        .collect();\n    assert_eq!(counts.len(), pp_size);\n    assert!(!counts.contains(&0));\n    let sum: usize = counts.iter().copied().sum();\n    assert_eq!(sum, total_layers);\n    counts\n}\n```\nOutput only the refactored Rust code.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            let enc = tok
+                .encode(code_prompt, false)
+                .map_err(|e| format!("encode: {e}"))?;
+            let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+            let out_len = args.output_len;
+
+            // Warmup & baseline standard greedy decode
+            let base_res = engine.generate_batch(&[prompt_ids.clone()], out_len, false)?;
+            let base_toks = &base_res.output_tokens[0];
+            let base_tpot = base_res.tpot_ms[0];
+            let base_tok_s = 1000.0 / base_tpot.max(1e-6);
+
+            // Lossless n-gram speculative decode (draft_k=8, ngram=3)
+            let (spec_toks, steps, mean_acc, spec_s, spec_tok_s) =
+                engine.generate_speculative_ngram(&prompt_ids, out_len, 8, 3)?;
+            let exact_match = *base_toks == spec_toks;
+            println!("=== End-to-End Lossless Prompt-Lookup Speculative PP ({parallel}, out={out_len}) ===");
+            println!(
+                "  exact_greedy_match={exact_match} | baseline={base_tok_s:.2} tok/s ({base_tpot:.2} ms/tok) | spec={spec_tok_s:.2} tok/s ({:.2} ms/tok) | speedup={:.2}x | steps={steps} | mean_accept={mean_acc:.2} tok/step (elapsed={spec_s:.3}s)",
+                1000.0 / spec_tok_s.max(1e-6),
+                spec_tok_s / base_tok_s.max(1e-6)
+            );
+            if !exact_match {
+                return Err(format!(
+                    "speculative mismatch! base={:?} spec={:?}",
+                    &base_toks[..base_toks.len().min(16)],
+                    &spec_toks[..spec_toks.len().min(16)]
+                )
+                .into());
+            }
+        }
+        "pd-bench" => {
+            let capacity = if args.max_seqs > 0 { args.max_seqs } else { 32 };
+            let max_seq_len = if args.max_seq_len > 0 {
+                args.max_seq_len
+            } else {
+                2304
+            };
+            let mut engine = PipelineEngine::load(
+                &args.model_dir,
+                parallel.clone(),
+                capacity,
+                max_seq_len,
+                args.max_batch_tokens,
+            )?;
+
+            // Warmup decode & prefill shapes
+            let _ = engine.generate_batch(&[vec![1000u32; 128]], 2, false)?;
+
+            // Realistic heterogeneous mixed P/D workload: 64 requests, prompts 128..2048, outputs 48..192
+            let prompt_lens = [128usize, 512, 1024, 2048, 256, 1536, 512, 1024];
+            let out_lens = [64usize, 128, 96, 64, 160, 96, 128, 192];
+            let n_total = 64usize;
+            let (tx, rx) = std::sync::mpsc::channel::<chug::engine::pipeline::live::Request>();
+            let mut receivers = Vec::with_capacity(n_total);
+            let mut submit_times = Vec::with_capacity(n_total);
+
+            let t_wall = std::time::Instant::now();
+            let producer = std::thread::spawn(move || {
+                let mut rxs = Vec::with_capacity(n_total);
+                let mut subs = Vec::with_capacity(n_total);
+                for i in 0..n_total {
+                    let plen = prompt_lens[i % prompt_lens.len()];
+                    let olen = out_lens[i % out_lens.len()];
+                    let prompt: Vec<u32> = (0..plen)
+                        .map(|t| 1000 + (((i * 131 + t * 17) % 30000) as u32))
+                        .collect();
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    let sub = std::time::Instant::now();
+                    let _ = tx.send(chug::engine::pipeline::live::Request {
+                        prompt,
+                        limit: olen,
+                        stop_on_eos: false,
+                        reply: rtx,
+                    });
+                    rxs.push((olen, rrx));
+                    subs.push(sub);
+                    // Stagger arrivals slightly after initial burst so long prefills arrive mid-decode
+                    if i >= capacity / 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
+                }
+                (rxs, subs)
+            });
+
+            let stats = engine.serve(rx, capacity, true)?;
+            let elapsed_s = t_wall.elapsed().as_secs_f64();
+            let (rxs, subs) = producer.join().map_err(|_| "producer panicked")?;
+            receivers.extend(rxs);
+            submit_times.extend(subs);
+
+            let mut ttfts = Vec::with_capacity(n_total);
+            let mut itls = Vec::new();
+            let mut total_out = 0usize;
+            let mut total_in = 0usize;
+            for (i, ((_, rrx), sub)) in receivers.into_iter().zip(submit_times).enumerate() {
+                total_in += prompt_lens[i % prompt_lens.len()];
+                let mut prev = None;
+                while let Ok(Ok(tok)) = rrx.recv() {
+                    total_out += 1;
+                    if let Some(p) = prev {
+                        itls.push(tok.at.duration_since(p).as_secs_f64() * 1000.0);
+                    } else {
+                        ttfts.push(tok.at.duration_since(sub).as_secs_f64() * 1000.0);
+                    }
+                    prev = Some(tok.at);
+                }
+            }
+            let pct = |v: &mut Vec<f64>, p: f64| -> f64 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                v.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((v.len() - 1) as f64 * p).round() as usize;
+                v[idx.min(v.len() - 1)]
+            };
+            let ttft_p50 = pct(&mut ttfts, 0.50);
+            let ttft_p95 = pct(&mut ttfts, 0.95);
+            let itl_p50 = pct(&mut itls, 0.50);
+            let itl_p95 = pct(&mut itls, 0.95);
+            let itl_p99 = pct(&mut itls, 0.99);
+            println!(
+                "layout,elapsed_s,out_tok_s,total_tok_s,ttft_p50_ms,ttft_p95_ms,itl_p50_ms,itl_p95_ms,itl_p99_ms,prefill_steps,decode_steps"
+            );
+            println!(
+                "{},{:.3},{:.2},{:.2},{:.1},{:.1},{:.2},{:.2},{:.2},{},{}",
+                parallel,
+                elapsed_s,
+                total_out as f64 / elapsed_s,
+                (total_in + total_out) as f64 / elapsed_s,
+                ttft_p50,
+                ttft_p95,
+                itl_p50,
+                itl_p95,
+                itl_p99,
+                stats.prefill_steps,
+                stats.decode_steps
+            );
+        }
+        "draft-spec-bench" => {
+            let max_seqs = if args.max_seqs > 0 { args.max_seqs } else { 16 };
+            let max_seq_len = if args.max_seq_len > 0 {
+                args.max_seq_len
+            } else {
+                1024
+            };
+            let mut target = PipelineEngine::load(
+                &args.model_dir,
+                parallel.clone(),
+                max_seqs,
+                max_seq_len,
+                args.max_batch_tokens,
+            )?;
+            let draft_parallel = ParallelConfig::new(1, 1, vec![args.devices[0]])?;
+            let mut draft = PipelineEngine::load(
+                &args.draft_model_dir,
+                draft_parallel,
+                max_seqs,
+                max_seq_len,
+                args.max_batch_tokens,
+            )?;
+
+            let tok = Tokenizer::from_file(args.model_dir.join("tokenizer.json"))
+                .map_err(|e| format!("tokenizer: {e}"))?;
+
+            let prompts: [(&str, &str); 4] = [
+                (
+                    "math",
+                    "<|im_start|>user\nSolve step by step: A train leaves station A at 60 km/h and another leaves station B 300 km away at 90 km/h 30 minutes later. When and where do they meet?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                ),
+                (
+                    "code",
+                    "<|im_start|>user\nWrite a clean, well-documented Python implementation of an LRU cache with O(1) get and put using a doubly linked list and hash map.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                ),
+                (
+                    "systems",
+                    "<|im_start|>user\nExplain how virtual memory page tables, TLBs, and copy-on-write fork() interact in Linux, and why huge pages help database workloads.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                ),
+                (
+                    "prose",
+                    "<|im_start|>user\nWrite the opening paragraphs of a sci-fi short story set on a tidally locked ocean planet where the first deep-sea relay station loses contact with orbit.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                ),
+            ];
+
+            let out_len = args.output_len;
+            // Warmup graphs for both draft and target
+            let warm_ids: Vec<u32> = tok.encode(prompts[0].1, false).unwrap().get_ids().to_vec();
+            let _ = target.generate_batch(&[warm_ids.clone()], 4, false)?;
+            let _ = draft.generate_batch(&[warm_ids.clone()], 4, false)?;
+            for k in [1usize, 2, 3, 4, 5, 6, 8, 9] {
+                let dummy = vec![warm_ids[0]; k];
+                for _ in 0..2 {
+                    let _ = target.spec_verify_step(&dummy, warm_ids.len() as u32)?;
+                    let _ = draft.spec_verify_step(&dummy, warm_ids.len() as u32)?;
+                }
+            }
+
+            println!("task,mode,k,exact_match,mean_accept,tok_s,speedup,detail");
+            for (name, text) in &prompts {
+                let ids: Vec<u32> = tok
+                    .encode(*text, false)
+                    .map_err(|e| format!("encode {name}: {e}"))?
+                    .get_ids()
+                    .to_vec();
+
+                let base = target.generate_batch(&[ids.clone()], out_len, false)?;
+                let base_toks = &base.output_tokens[0];
+                let base_tok_s = 1000.0 / base.tpot_ms[0].max(1e-6);
+                println!(
+                    "{name},baseline,0,true,1.00,{base_tok_s:.2},1.00x,tpot={:.2}ms",
+                    base.tpot_ms[0]
+                );
+
+                for &k in &[3usize, 5, 8] {
+                    let (spec_toks, steps, acc, ds, vs, tot, toks) =
+                        target.generate_speculative_draft(&mut draft, &ids, out_len, k)?;
+                    let exact = *base_toks == spec_toks;
+                    let match_prefix = base_toks
+                        .iter()
+                        .zip(&spec_toks)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    println!(
+                        "{name},draft_verify,{k},{exact},{acc:.2},{toks:.2},{:.2}x,steps={steps} draft={:.2}s verify={:.2}s tot={:.2}s prefix={match_prefix}/{out_len}",
+                        toks / base_tok_s.max(1e-6),
+                        ds,
+                        vs,
+                        tot
+                    );
+                }
+
+                if parallel.pp_size >= 2 {
+                    for &k in &[2usize, 3, 4] {
+                        let (spec_toks, waves, hits, launched, acc, tot, toks) =
+                            target.generate_speculative_pipelined(&mut draft, &ids, out_len, k)?;
+                        let exact = *base_toks == spec_toks;
+                        let match_prefix = base_toks
+                            .iter()
+                            .zip(&spec_toks)
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        println!(
+                            "{name},pipelined_pp,{k},{exact},{acc:.2},{toks:.2},{:.2}x,waves={waves} w2_hits={hits}/{launched} tot={:.2}s prefix={match_prefix}/{out_len}",
+                            toks / base_tok_s.max(1e-6),
+                            tot
+                        );
+                    }
+                }
             }
         }
         other => {

@@ -304,7 +304,9 @@ pub struct CublasHandle {
     last_blas_stream: CudaStreamRaw,
     workspace: DeviceBuffer<u8>,
     autotuned: AutotunedAlgos,
-    plans: HashMap<(usize, usize, usize, c_int), CachedPlan>,
+    // Plan identity includes the heuristic policy for the same-load control.
+    plans: HashMap<(usize, usize, usize, c_int, bool), CachedPlan>,
+    pub(crate) skip_prefill_tuning: bool,
 }
 
 unsafe impl Send for CublasHandle {}
@@ -345,6 +347,7 @@ impl CublasHandle {
             workspace,
             autotuned,
             plans: HashMap::new(),
+            skip_prefill_tuning: false,
         })
     }
 
@@ -503,10 +506,11 @@ impl CublasHandle {
         self.ctx.bind_to_thread()?;
 
         let dtype = T::CUDA_DATA_TYPE;
-        let key = (m, n, k, dtype);
+        let skip = m > 512 && self.skip_prefill_tuning;
+        let key = (m, n, k, dtype, skip);
 
         if !self.plans.contains_key(&key) {
-            let plan = self.build_plan(m, n, k, dtype)?;
+            let plan = self.build_plan(m, n, k, dtype, skip)?;
             self.plans.insert(key, plan);
         }
         let plan = self.plans.get(&key).unwrap();
@@ -662,10 +666,11 @@ impl CublasHandle {
         n: usize,
         k: usize,
         dtype: c_int,
+        skip: bool,
     ) -> Result<CachedPlan, CublasError> {
         let (desc, layout_a, layout_b, layout_c) = self.create_descs(m, n, k, dtype)?;
 
-        if let Some(&data) = self.autotuned.get(&(m, n, k, dtype)) {
+        if !skip && let Some(&data) = self.autotuned.get(&(m, n, k, dtype)) {
             return Ok(CachedPlan {
                 desc,
                 layout_a,

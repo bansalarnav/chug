@@ -1,5 +1,19 @@
 use cuda_device::cuda_module;
 
+/// Workspace uses 132 FP32 values per partition (two statistics, padding
+/// and one unnormalized output vector) in the idle BF16 gate/up scratch.
+/// Aim for a few waves of independent 128-thread blocks. Very short rows
+/// need no second reduction. The grid stays fixed during CUDA graph replay.
+pub fn kv_chunks(rows: usize, heads: usize, max_len: usize, scratch_bf16: usize) -> usize {
+    let work = rows.saturating_mul(heads).max(1);
+    512usize.div_ceil(work)
+        .min(32)
+        .min(max_len.div_ceil(128))
+        .min(scratch_bf16 / work / 264)
+        .max(1)
+}
+
+
 #[cuda_module]
 #[allow(clippy::too_many_arguments)]
 pub mod gpu {
@@ -379,6 +393,98 @@ pub mod gpu {
                 *k_cache.get_unchecked_mut(kv_idx) = T::from_f32(rotated);
                 *v_cache.get_unchecked_mut(kv_idx) = v_val;
             }
+        }
+    }
+
+    /// Four NeoX heads per CTA, one per warp. The four column groups
+    /// reproduce the original warp XOR sums and the second-level reduction
+    /// (groups 0+2 and 1+3). Rotating both halves in registers eliminates
+    /// the shared exchange and halves the number of trigonometric evaluations.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            n_q_heads > 0,
+            n_kv_heads > 0,
+            head_dim == 128,
+            positions.len() >= n_tokens,
+            seq_ids.len() >= n_tokens,
+            qkv.len() >= n_tokens * (n_q_heads + 2*n_kv_heads) * head_dim,
+            q_out.len() >= n_tokens * n_q_heads * head_dim,
+        ),
+    )]
+    pub fn warp_qk_norm_rope(
+        qkv: &[Bf16],
+        q_norm_w: &[Bf16],
+        k_norm_w: &[Bf16],
+        positions: &[u32],
+        seq_ids: &[u32],
+        mut q_out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        mut k_cache: DisjointSlice<Bf16, thread::Index2D<1>>,
+        mut v_cache: DisjointSlice<Bf16, thread::Index2D<1>>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq_len: u32,
+        use_qk_norm: u32,
+        eps: f32,
+        rope_theta: f32,
+    ) {
+        let token = thread::blockIdx_x();
+        let head = thread::blockIdx_y()*4 + warp::warp_id();
+        if token>=n_tokens || head>=n_q_heads+n_kv_heads || head_dim != 128 {return;}
+        let x=warp::lane_id() as usize;
+        let is_q=head<n_q_heads;
+        let pos=unsafe{*positions.get_unchecked(token as usize)};
+        let offset=((token as usize)*(n_q_heads+2*n_kv_heads) as usize + head as usize)*128+x;
+        let val = |i:usize| unsafe { qkv.get_unchecked(offset+i).to_f32() };
+        let (mut a,mut b,mut c,mut d)=(val(0),val(32),val(64),val(96));
+        let rot = |col: usize| {
+            let exponent=-2.0 * (col as f32) / 128.0;
+            (pos as f32 * rope_theta.powf(exponent)).sin_cos()
+        };
+        let (s0,c0)=rot(x);
+        let (s1,c1)=rot(x+32);
+        if use_qk_norm!=0 {
+            let g0=warp_reduce_sum(a*a);
+            let g1=warp_reduce_sum(b*b);
+            let g2=warp_reduce_sum(c*c);
+            let g3=warp_reduce_sum(d*d);
+            let sum=(g0+g2)+(g1+g3);
+            let inv=1.0/(sum / 128.0 + eps).sqrt();
+            let w = if is_q { q_norm_w } else { k_norm_w };
+            a=(a*inv)*w[x].to_f32();
+            b=(b*inv)*w[x+32].to_f32();
+            c=(c*inv)*w[x+64].to_f32();
+            d=(d*inv)*w[x+96].to_f32();
+        }
+        let t0=Bf16::from_f32(a*c0-c*s0);
+        let t1=Bf16::from_f32(b*c1-d*s1);
+        let t2=Bf16::from_f32(c*c0+a*s0);
+        let t3=Bf16::from_f32(d*c1+b*s1);
+        let dst=if is_q {
+            let index=(token as usize*n_q_heads as usize+head as usize)*128+x;
+            unsafe {q_out.as_mut_ptr().add(index)}
+        }else{
+            let seq=unsafe{*seq_ids.get_unchecked(token as usize)};
+            let index=((seq as usize * max_seq_len as usize + pos as usize)*n_kv_heads as usize+
+                (head-n_q_heads) as usize)*128+x;
+            let value=offset+n_kv_heads as usize*128;
+            unsafe {
+                for i in 0..4 {
+                    *v_cache.get_unchecked_mut(index+i*32)=*qkv.get_unchecked(value+i*32);
+                }
+                k_cache.as_mut_ptr().add(index)
+            }
+        };
+        unsafe {
+            dst.write(t0);
+            dst.add(32).write(t1);
+            dst.add(64).write(t2);
+            dst.add(96).write(t3);
         }
     }
 
@@ -880,7 +986,7 @@ pub mod gpu {
         v_cache: &[Bf16],
         positions: &[u32],
         seq_ids: &[u32],
-        mut out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        out: DisjointSlice<Bf16, thread::Index2D<1>>,
         n_tokens: u32,
         n_q_heads: u32,
         n_kv_heads: u32,
@@ -888,8 +994,101 @@ pub mod gpu {
         max_seq_len: u32,
         scale: f32,
     ) {
+        small_gqa::<1>(q, k_cache, v_cache, positions, seq_ids, out, n_tokens,
+            n_q_heads, n_kv_heads, head_dim, max_seq_len, scale, 0);
+    }
+
+    /// Fetch several independent cache lines ahead of the ordered softmax.
+    /// Preserve the original mapping of positions to warps and FP32 merge.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            n_kv_heads > 0,
+            n_q_heads > 0,
+            head_dim == 128,
+            positions.len() >= n_tokens,
+            seq_ids.len() >= n_tokens,
+            q.len() >= n_tokens * n_q_heads * head_dim,
+            out.len() >= n_tokens * n_q_heads * head_dim,
+        ),
+    )]
+    pub fn prefetch_gqa_attention(
+        q: &[Bf16],
+        k_cache: &[Bf16],
+        v_cache: &[Bf16],
+        positions: &[u32],
+        seq_ids: &[u32],
+        out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq_len: u32,
+        scale: f32,
+    ) {
+        small_gqa::<8>(q, k_cache, v_cache, positions, seq_ids, out, n_tokens,
+            n_q_heads, n_kv_heads, head_dim, max_seq_len, scale, 0);
+    }
+
+    /// Partition a long KV sequence across blocks of four warps. Each
+    /// block writes a disjoint FP32 state for the following merge kernel.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            n_kv_heads > 0,
+            n_q_heads > 0,
+            head_dim == 128,
+            positions.len() >= n_tokens,
+            seq_ids.len() >= n_tokens,
+            q.len() >= n_tokens * n_q_heads * head_dim,
+            parts > 0,
+            out.len() >= n_tokens * n_q_heads * parts * 264,
+        ),
+    )]
+    pub fn partial_gqa_attention(
+        q: &[Bf16],
+        k_cache: &[Bf16],
+        v_cache: &[Bf16],
+        positions: &[u32],
+        seq_ids: &[u32],
+        out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq_len: u32,
+        scale: f32,
+        parts: u32,
+    ) {
+        small_gqa::<8>(q, k_cache, v_cache, positions, seq_ids, out, n_tokens,
+            n_q_heads, n_kv_heads, head_dim, max_seq_len, scale, parts);
+    }
+
+    #[inline(always)]
+    fn small_gqa<const N: usize>(
+        q: &[Bf16],
+        k_cache: &[Bf16],
+        v_cache: &[Bf16],
+        positions: &[u32],
+        seq_ids: &[u32],
+        mut out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq_len: u32,
+        scale: f32,
+        parts: u32,
+    ) {
         let token = thread::blockIdx_x();
-        let q_head = thread::blockIdx_y();
+        let group = thread::blockIdx_y();
+        let q_head = if parts == 0 { group } else { group / parts };
         if token >= n_tokens || q_head >= n_q_heads {
             return;
         }
@@ -912,7 +1111,17 @@ pub mod gpu {
         );
 
         let seq_id = unsafe { *seq_ids.get_unchecked(token as usize) } as usize;
-        let active_len = (unsafe { *positions.get_unchecked(token as usize) } as usize) + 1;
+        let len = unsafe { *positions.get_unchecked(token as usize) } + 1;
+        let (start, active_len) = if parts == 0 {
+            (0, len as usize)
+        } else {
+            // One graph also serves ragged rows. Never consume a partial
+            // that was left behind by a longer request in this KV slot.
+            let active = parts.min((len+127)/128);
+            let part = group % parts;
+            if part >= active { return; }
+            ((len*part/active) as usize, (len*(part+1)/active) as usize)
+        };
         let kv_stride = (n_kv_heads as usize) * hd;
         let seq_kv_base =
             seq_id * (max_seq_len as usize) * kv_stride + (kv_head as usize) * hd + lane_d;
@@ -924,29 +1133,51 @@ pub mod gpu {
         let mut a2 = 0.0f32;
         let mut a3 = 0.0f32;
 
-        let mut s = warp_id;
-        let mut kv_off = seq_kv_base + warp_id * kv_stride;
+        let mut s = start + warp_id;
+        let mut kv_off = seq_kv_base + s * kv_stride;
         let step_stride = 4 * kv_stride;
         while s < active_len {
-            let kw = unsafe { *(k_cache.as_ptr().add(kv_off) as *const u64) };
-            let (k0, k1, k2, k3) = unpack_bf16x4(kw);
-            let score = warp_reduce_sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+            let mut keys = [0u64; 8];
+            let mut values = [0u64; 8];
+            // Turn independent cache loads into a group of outstanding reads.
+            // Clamp tail addresses to the first valid position in this group.
+            for j in 0..N {
+                let off = if s + 4 * j < active_len { kv_off + j * step_stride } else { kv_off };
+                unsafe {
+                    keys[j] = *(k_cache.as_ptr().add(off) as *const u64);
+                    values[j] = *(v_cache.as_ptr().add(off) as *const u64);
+                }
+            }
+            // Constant indices keep the input tiles in registers. An
+            // indexed inner loop causes the PTX backend to spill both arrays.
+            let mut consume = |kw:u64, vw:u64| {
+                let (k0, k1, k2, k3) = unpack_bf16x4(kw);
+                let score = warp_reduce_sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
 
-            let new_m = m.max(score);
-            let rescale = if l == 0.0 { 0.0 } else { (m - new_m).exp2() };
-            let w = (score - new_m).exp2();
-            l = l * rescale + w;
+                let new_m = m.max(score);
+                let rescale = if l == 0.0 { 0.0 } else { (m - new_m).exp2() };
+                let w = (score - new_m).exp2();
+                l = l * rescale + w;
 
-            let vw = unsafe { *(v_cache.as_ptr().add(kv_off) as *const u64) };
-            let (v0, v1, v2, v3) = unpack_bf16x4(vw);
-            a0 = a0 * rescale + w * v0;
-            a1 = a1 * rescale + w * v1;
-            a2 = a2 * rescale + w * v2;
-            a3 = a3 * rescale + w * v3;
-            m = new_m;
-
-            kv_off += step_stride;
-            s += 4;
+                let (v0, v1, v2, v3) = unpack_bf16x4(vw);
+                a0 = a0 * rescale + w * v0;
+                a1 = a1 * rescale + w * v1;
+                a2 = a2 * rescale + w * v2;
+                a3 = a3 * rescale + w * v3;
+                m = new_m;
+            };
+            consume(keys[0],values[0]);
+            if N == 8 {
+                if s + 4 < active_len { consume(keys[1],values[1]); }
+                if s + 8 < active_len { consume(keys[2],values[2]); }
+                if s + 12 < active_len { consume(keys[3],values[3]); }
+                if s + 16 < active_len { consume(keys[4],values[4]); }
+                if s + 20 < active_len { consume(keys[5],values[5]); }
+                if s + 24 < active_len { consume(keys[6],values[6]); }
+                if s + 28 < active_len { consume(keys[7],values[7]); }
+            }
+            kv_off += N * step_stride;
+            s += N * 4;
         }
 
         // Merge 4 warps in shared memory: M[4], L[4], A[4 * 128]
@@ -988,7 +1219,7 @@ pub mod gpu {
             let w1 = if l1 == 0.0 { 0.0 } else { (m1 - gm).exp2() };
             let w2 = if l2 == 0.0 { 0.0 } else { (m2 - gm).exp2() };
             let w3 = if l3 == 0.0 { 0.0 } else { (m3 - gm).exp2() };
-            let inv_gl = 1.0 / (l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3);
+            let gl = l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3;
 
             let mut o0 = 0.0f32;
             let mut o1 = 0.0f32;
@@ -1008,11 +1239,87 @@ pub mod gpu {
                 }
             }
 
+            if parts > 0 {
+                let index = token as usize * n_q_heads as usize * parts as usize + group as usize;
+                // The allocator supplies aligned storage. Each group owns
+                // 264 BF16 slots, and each lane stores four distinct floats.
+                unsafe {
+                    let offset = index * 264;
+                    if lane == 0 {
+                        let meta = out.as_mut_ptr().add(offset) as *mut f32;
+                        meta.write(gm);
+                        meta.add(1).write(gl);
+                    }
+                    let ptr = out.as_mut_ptr().add(offset + 8 + 2*lane_d) as *mut f32;
+                    ptr.write(o0);
+                    ptr.add(1).write(o1);
+                    ptr.add(2).write(o2);
+                    ptr.add(3).write(o3);
+                }
+                return;
+            }
+            let inv_gl = 1.0 / gl;
             let packed = pack_bf16x4(o0 * inv_gl, o1 * inv_gl, o2 * inv_gl, o3 * inv_gl);
             unsafe {
-                let dst_ptr = out.get_unchecked_mut(q_base + lane_d) as *mut Bf16 as *mut u64;
+                let dst_ptr = out.as_mut_ptr().add(q_base + lane_d) as *mut u64;
                 *dst_ptr = packed;
             }
+        }
+    }
+
+    /// Merge log-sum-exp statistics and unnormalized vectors in FP32.
+    /// One warp per query head. Round to BF16 once, after normalization.
+    #[kernel]
+    #[launch_bounds(32)]
+    #[launch_contract(
+        domain = 2,
+        dynamic_shared = 0,
+        requires = (
+            parts > 0,
+            positions.len() >= n_tokens,
+            scratch.len() >= n_tokens * n_q_heads * parts * 264,
+            out.len() >= n_tokens * n_q_heads * 128,
+        ),
+    )]
+    pub fn merge_gqa_attention(
+        scratch: &[Bf16],
+        positions: &[u32],
+        mut out: DisjointSlice<Bf16, thread::Index2D<1>>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        parts: u32,
+    ) {
+        let token = thread::blockIdx_x();
+        let head = thread::blockIdx_y();
+        if token >= n_tokens || head >= n_q_heads { return; }
+        let row = (token * n_q_heads + head) as usize;
+        let col = 4 * warp::lane_id() as usize;
+        let len = unsafe { *positions.get_unchecked(token as usize) } + 1;
+        let active = parts.min((len+127)/128) as usize;
+        let base = unsafe { (scratch.as_ptr() as *const f32).add(row * parts as usize * 132) };
+        let mut high = f32::NEG_INFINITY;
+        for part in 0..active {
+            high = high.max(unsafe { *base.add(part*132) });
+        }
+        let mut norm = 0.0f32;
+        let (mut a,mut b,mut c,mut d) = (0.0f32,0.0f32,0.0f32,0.0f32);
+        for part in 0..active {
+            unsafe {
+                let v = base.add(part*132);
+                let weight = (v.read() - high).exp2();
+                norm += weight * v.add(1).read();
+                let x = v.add(4+col);
+                a += weight*x.read();
+                b += weight*x.add(1).read();
+                c += weight*x.add(2).read();
+                d += weight*x.add(3).read();
+            }
+        }
+        let inv = 1.0 / norm;
+        let packed = pack_bf16x4(a*inv, b*inv, c*inv, d*inv);
+        unsafe {
+            let ptr = out.as_mut_ptr().add(row*128+col) as *mut u64;
+            ptr.write(packed);
         }
     }
 
@@ -1594,6 +1901,27 @@ pub mod gpu {
                     + (*local_src.get_unchecked(i)).to_f32()
                     + (*peer_ptr.add(i)).to_f32();
                 *dst.get_unchecked_mut(i) = T::from_f32(d);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kv_chunks;
+    #[test]
+    fn kv_split_respects_work_and_storage_bounds() {
+        assert_eq!(kv_chunks(1, 16, 120, 1_000_000), 1);
+        assert_eq!(kv_chunks(1, 16, 8192, 512*264), 32);
+        assert_eq!(kv_chunks(1, 16, 8192, 16*3*264), 3);
+        assert_eq!(kv_chunks(1, 16, 8192, 4), 1);
+        assert_eq!(kv_chunks(8, 64, 8192, 16_000_000), 1);
+        for m in 1..16 {
+            for heads in [8, 12, 16, 32, 64, 96] {
+                for storage in [0, 1000, 40000, 500000] {
+                    let n = kv_chunks(m, heads, 4001, storage);
+                    assert!(n==1 || n*m*heads*264 <= storage);
+                }
             }
         }
     }

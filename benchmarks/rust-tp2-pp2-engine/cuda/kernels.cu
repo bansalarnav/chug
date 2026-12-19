@@ -47,6 +47,13 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 //   K: [max_seqs, max_seq_len, n_kv_local, 128] (BF16) -> seq_id
 //   V: [max_seqs, max_seq_len, n_kv_local, 128] (BF16) -> seq_id
 //   O: [total_m, n_q_local, 128] (BF16) -> slice starting at q_tok_off
+// A launch can cover multiple independent sequences. The CUDA driver copies
+// the small span table into the kernel argument block synchronously, so there
+// is no device allocation or asynchronous host-buffer lifetime to manage.
+struct PrefillSpan { int offset, seq, position, length; };
+struct PrefillBatch { PrefillSpan spans[32]; };
+struct SingleSpan {};
+template<typename Batch>
 __global__ void __launch_bounds__(128, 2)
 flash_attn_prefill_bf16_hd128_kernel(
     const __nv_bfloat16* __restrict__ q_ptr,
@@ -61,9 +68,19 @@ flash_attn_prefill_bf16_hd128_kernel(
     int n_q_local,
     int n_kv_local,
     int max_seq_len,
-    float scale
+    float scale,
+    Batch batch
 ) {
     constexpr int BR = 64;
+    if constexpr (sizeof(Batch) > 1) {
+        const auto& span = batch.spans[blockIdx.z];
+        q_tok_off = span.offset;
+        q_pos0 = span.position;
+        seq_id = span.seq;
+        q_len = span.length;
+        kv_len = q_pos0 + q_len;
+        if (blockIdx.x * BR >= q_len) return;
+    }
     constexpr int BC = 32;
     constexpr int HD = 128;
     constexpr int STRIDE = HD + 8; // +8 bf16 padding eliminates shared-mem bank conflicts
@@ -568,7 +585,7 @@ bf16_gemv_small_m_kernel(
 // ============================================================================
 // 5. 128-bit Vectorized P2P NVLink Add2 + Residual + RMSNorm
 // ============================================================================
-__global__ void p2p_add2_rmsnorm_vec8_kernel(
+template<bool Reduced> __global__ void p2p_add2_rmsnorm_vec8_kernel(
     __nv_bfloat16* __restrict__ hidden,
     const __nv_bfloat16* __restrict__ local_delta,
     const __nv_bfloat16* __restrict__ peer_delta,
@@ -586,12 +603,24 @@ __global__ void p2p_add2_rmsnorm_vec8_kernel(
 
     int4* __restrict__ h_row = reinterpret_cast<int4*>(hidden) + (size_t)row * h_vec;
     const int4* __restrict__ l_row = reinterpret_cast<const int4*>(local_delta) + (size_t)row * h_vec;
-    const int4* __restrict__ p_row = reinterpret_cast<const int4*>(peer_delta) + (size_t)row * h_vec;
+    const int4* __restrict__ p_row = Reduced ? nullptr : reinterpret_cast<const int4*>(peer_delta) + (size_t)row * h_vec;
     const int4* __restrict__ w_row = reinterpret_cast<const int4*>(weight);
     int4* __restrict__ o_row = reinterpret_cast<int4*>(out) + (size_t)row * h_vec;
 
     float sum_sq = 0.0f;
     for (int i = tid; i < h_vec; i += n_threads) {
+        if constexpr(Reduced){
+            const float2* sums=reinterpret_cast<const float2*>(local_delta)+(size_t)row*h/2+i*4;
+            uint32_t nu[4];
+            #pragma unroll
+            for(int j=0;j<4;++j){
+                float2 v=sums[j];
+                sum_sq+=v.x*v.x+v.y*v.y;
+                nu[j]=pack_bf16_pair(v.x,v.y);
+            }
+            h_row[i]=make_int4(nu[0],nu[1],nu[2],nu[3]);
+            continue;
+        }
         int4 hv = h_row[i];
         int4 lv = l_row[i];
         int4 pv = p_row[i];
@@ -768,9 +797,33 @@ int chug_flash_attn_prefill_bf16_hd128(
         reinterpret_cast<const __nv_bfloat16*>(v_cache),
         reinterpret_cast<__nv_bfloat16*>(o_ptr),
         q_tok_off, q_pos0, q_len, kv_len, seq_id,
-        n_q_local, n_kv_local, max_seq_len, scale
+        n_q_local, n_kv_local, max_seq_len, scale, SingleSpan{}
     );
     return (int)cudaGetLastError();
+}
+
+int chug_packed_prefill(
+    void* stream_ptr, const void* q, const void* k, const void* v, void* o,
+    const PrefillSpan* spans, int count, int heads, int kv_heads, int max_len, float scale
+) {
+    const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    for (int base = 0; base < count; base += 32) {
+        PrefillBatch batch{};
+        const int n = min(count - base, 32);
+        int longest = 0;
+        for (int i = 0; i < n; ++i) {
+            batch.spans[i] = spans[base+i];
+            longest = max(longest, spans[base+i].length);
+        }
+        dim3 grid((longest + 63) / 64, heads, n);
+        flash_attn_prefill_bf16_hd128_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+            static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(o),
+            0, 0, 0, 0, 0, heads, kv_heads, max_len, scale, batch);
+        auto rc = cudaGetLastError();
+        if (rc != cudaSuccess) return (int)rc;
+    }
+    return 0;
 }
 
 int chug_flash_decode_gqa_bf16_hd128(
@@ -856,7 +909,15 @@ int chug_p2p_add2_rmsnorm_vec8(
     int threads = (h >= 2048) ? 512 : 256;
     dim3 grid(m, 1, 1);
     dim3 block(threads, 1, 1);
-    p2p_add2_rmsnorm_vec8_kernel<<<grid, block, 0, stream>>>(
+    if(peer_delta) p2p_add2_rmsnorm_vec8_kernel<false><<<grid, block, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(hidden),
+        reinterpret_cast<const __nv_bfloat16*>(local_delta),
+        reinterpret_cast<const __nv_bfloat16*>(peer_delta),
+        reinterpret_cast<const __nv_bfloat16*>(weight),
+        reinterpret_cast<__nv_bfloat16*>(out),
+        m, h, eps
+    );
+    else p2p_add2_rmsnorm_vec8_kernel<true><<<grid, block, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(hidden),
         reinterpret_cast<const __nv_bfloat16*>(local_delta),
         reinterpret_cast<const __nv_bfloat16*>(peer_delta),
@@ -868,4 +929,407 @@ int chug_p2p_add2_rmsnorm_vec8(
 }
 
 } // extern "C"
+
+// ============================================================================
+// 7. Sliced-Column Fused Residual Add + RMSNorm (for N-Split Overlapped TP4)
+// ============================================================================
+// `sliced_delta` holds `num_slices` contiguous `[m_stride, h / num_slices]` buffers back-to-back.
+__global__ void sliced_add_rmsnorm_vec8_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ sliced_delta,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice,
+    float eps
+) {
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x;
+    const int n_threads = blockDim.x;
+    const int h_vec = h >> 3;
+    const int hs_vec = h_slice >> 3;
+
+    int4* __restrict__ h_row = reinterpret_cast<int4*>(hidden) + (size_t)row * h_vec;
+    const int4* __restrict__ d_base = reinterpret_cast<const int4*>(sliced_delta);
+    const int4* __restrict__ w_row = reinterpret_cast<const int4*>(weight);
+    int4* __restrict__ o_row = reinterpret_cast<int4*>(out) + (size_t)row * h_vec;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int s = i / hs_vec;
+        const int c_vec = i - s * hs_vec;
+        const size_t d_idx = ((size_t)s * m_stride + row) * hs_vec + c_vec;
+
+        const int4 hv = h_row[i];
+        const int4 dv = d_base[d_idx];
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t du[4] = {(uint32_t)dv.x, (uint32_t)dv.y, (uint32_t)dv.z, (uint32_t)dv.w};
+        uint32_t nu[4];
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, bd;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&bd, &du[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fd = __bfloat1622float2(bd);
+            float x0 = fh.x + fd.x;
+            float x1 = fh.y + fd.y;
+            sum_sq += x0 * x0 + x1 * x1;
+            nu[j] = pack_bf16_pair(x0, x1);
+        }
+        h_row[i] = make_int4((int)nu[0], (int)nu[1], (int)nu[2], (int)nu[3]);
+    }
+
+    __shared__ float smem[32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, off);
+    }
+    if (lane == 0) smem[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (n_threads >> 5)) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        if (lane == 0) smem[0] = rsqrtf(v / (float)h + eps);
+    }
+    __syncthreads();
+    const float inv_rms = smem[0];
+
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int4 hv = h_row[i];
+        const int4 wv = __ldg(w_row + i);
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t wu[4] = {(uint32_t)wv.x, (uint32_t)wv.y, (uint32_t)wv.z, (uint32_t)wv.w};
+        uint32_t ou[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, bw;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&bw, &wu[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fw = __bfloat1622float2(bw);
+            ou[j] = pack_bf16_pair(fh.x * inv_rms * fw.x, fh.y * inv_rms * fw.y);
+        }
+        o_row[i] = make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
+    }
+}
+
+__global__ void sliced_add_inplace_vec8_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ sliced_delta,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice
+) {
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x;
+    const int n_threads = blockDim.x;
+    const int h_vec = h >> 3;
+    const int hs_vec = h_slice >> 3;
+
+    int4* __restrict__ h_row = reinterpret_cast<int4*>(hidden) + (size_t)row * h_vec;
+    const int4* __restrict__ d_base = reinterpret_cast<const int4*>(sliced_delta);
+
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int s = i / hs_vec;
+        const int c_vec = i - s * hs_vec;
+        const size_t d_idx = ((size_t)s * m_stride + row) * hs_vec + c_vec;
+
+        const int4 hv = h_row[i];
+        const int4 dv = d_base[d_idx];
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t du[4] = {(uint32_t)dv.x, (uint32_t)dv.y, (uint32_t)dv.z, (uint32_t)dv.w};
+        uint32_t nu[4];
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, bd;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&bd, &du[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fd = __bfloat1622float2(bd);
+            nu[j] = pack_bf16_pair(fh.x + fd.x, fh.y + fd.y);
+        }
+        h_row[i] = make_int4((int)nu[0], (int)nu[1], (int)nu[2], (int)nu[3]);
+    }
+}
+
+extern "C" {
+
+int chug_sliced_add_rmsnorm_vec8(
+    void* stream_ptr,
+    void* hidden,
+    const void* sliced_delta,
+    const void* weight,
+    void* out,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice,
+    float eps
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = (h >= 2048) ? 512 : 256;
+    dim3 grid(m, 1, 1);
+    dim3 block(threads, 1, 1);
+    sliced_add_rmsnorm_vec8_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(hidden),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_delta),
+        reinterpret_cast<const __nv_bfloat16*>(weight),
+        reinterpret_cast<__nv_bfloat16*>(out),
+        m, m_stride, h, h_slice, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int chug_sliced_add_inplace_vec8(
+    void* stream_ptr,
+    void* hidden,
+    const void* sliced_delta,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = (h >= 2048) ? 512 : 256;
+    dim3 grid(m, 1, 1);
+    dim3 block(threads, 1, 1);
+    sliced_add_inplace_vec8_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(hidden),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_delta),
+        m, m_stride, h, h_slice
+    );
+    return (int)cudaGetLastError();
+}
+
+} // extern "C"
+
+__global__ void sliced_add2_rmsnorm_vec8_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ sliced_a,
+    const __nv_bfloat16* __restrict__ sliced_b,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice,
+    float eps
+) {
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x;
+    const int n_threads = blockDim.x;
+    const int h_vec = h >> 3;
+    const int hs_vec = h_slice >> 3;
+
+    int4* __restrict__ h_row = reinterpret_cast<int4*>(hidden) + (size_t)row * h_vec;
+    const int4* __restrict__ a_base = reinterpret_cast<const int4*>(sliced_a);
+    const int4* __restrict__ b_base = reinterpret_cast<const int4*>(sliced_b);
+    const int4* __restrict__ w_row = reinterpret_cast<const int4*>(weight);
+    int4* __restrict__ o_row = reinterpret_cast<int4*>(out) + (size_t)row * h_vec;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int s = i / hs_vec;
+        const int c_vec = i - s * hs_vec;
+        const size_t d_idx = ((size_t)s * m_stride + row) * hs_vec + c_vec;
+
+        const int4 hv = h_row[i];
+        const int4 av = a_base[d_idx];
+        const int4 bv = b_base[d_idx];
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t au[4] = {(uint32_t)av.x, (uint32_t)av.y, (uint32_t)av.z, (uint32_t)av.w};
+        uint32_t bu[4] = {(uint32_t)bv.x, (uint32_t)bv.y, (uint32_t)bv.z, (uint32_t)bv.w};
+        uint32_t nu[4];
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, ba, bb;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&ba, &au[j], 4);
+            memcpy(&bb, &bu[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fa = __bfloat1622float2(ba);
+            float2 fb = __bfloat1622float2(bb);
+            float x0 = fh.x + fa.x + fb.x;
+            float x1 = fh.y + fa.y + fb.y;
+            sum_sq += x0 * x0 + x1 * x1;
+            nu[j] = pack_bf16_pair(x0, x1);
+        }
+        h_row[i] = make_int4((int)nu[0], (int)nu[1], (int)nu[2], (int)nu[3]);
+    }
+
+    __shared__ float smem[32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, off);
+    }
+    if (lane == 0) smem[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (n_threads >> 5)) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        if (lane == 0) smem[0] = rsqrtf(v / (float)h + eps);
+    }
+    __syncthreads();
+    const float inv_rms = smem[0];
+
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int4 hv = h_row[i];
+        const int4 wv = __ldg(w_row + i);
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t wu[4] = {(uint32_t)wv.x, (uint32_t)wv.y, (uint32_t)wv.z, (uint32_t)wv.w};
+        uint32_t ou[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, bw;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&bw, &wu[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fw = __bfloat1622float2(bw);
+            ou[j] = pack_bf16_pair(fh.x * inv_rms * fw.x, fh.y * inv_rms * fw.y);
+        }
+        o_row[i] = make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
+    }
+}
+
+__global__ void sliced_add2_inplace_vec8_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ sliced_a,
+    const __nv_bfloat16* __restrict__ sliced_b,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice
+) {
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x;
+    const int n_threads = blockDim.x;
+    const int h_vec = h >> 3;
+    const int hs_vec = h_slice >> 3;
+
+    int4* __restrict__ h_row = reinterpret_cast<int4*>(hidden) + (size_t)row * h_vec;
+    const int4* __restrict__ a_base = reinterpret_cast<const int4*>(sliced_a);
+    const int4* __restrict__ b_base = reinterpret_cast<const int4*>(sliced_b);
+
+    for (int i = tid; i < h_vec; i += n_threads) {
+        const int s = i / hs_vec;
+        const int c_vec = i - s * hs_vec;
+        const size_t d_idx = ((size_t)s * m_stride + row) * hs_vec + c_vec;
+
+        const int4 hv = h_row[i];
+        const int4 av = a_base[d_idx];
+        const int4 bv = b_base[d_idx];
+        uint32_t hu[4] = {(uint32_t)hv.x, (uint32_t)hv.y, (uint32_t)hv.z, (uint32_t)hv.w};
+        uint32_t au[4] = {(uint32_t)av.x, (uint32_t)av.y, (uint32_t)av.z, (uint32_t)av.w};
+        uint32_t bu[4] = {(uint32_t)bv.x, (uint32_t)bv.y, (uint32_t)bv.z, (uint32_t)bv.w};
+        uint32_t nu[4];
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 bh, ba, bb;
+            memcpy(&bh, &hu[j], 4);
+            memcpy(&ba, &au[j], 4);
+            memcpy(&bb, &bu[j], 4);
+            float2 fh = __bfloat1622float2(bh);
+            float2 fa = __bfloat1622float2(ba);
+            float2 fb = __bfloat1622float2(bb);
+            nu[j] = pack_bf16_pair(fh.x + fa.x + fb.x, fh.y + fa.y + fb.y);
+        }
+        h_row[i] = make_int4((int)nu[0], (int)nu[1], (int)nu[2], (int)nu[3]);
+    }
+}
+
+extern "C" {
+
+int chug_sliced_add2_rmsnorm_vec8(
+    void* stream_ptr,
+    void* hidden,
+    const void* sliced_a,
+    const void* sliced_b,
+    const void* weight,
+    void* out,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice,
+    float eps
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = (h >= 2048) ? 512 : 256;
+    dim3 grid(m, 1, 1);
+    dim3 block(threads, 1, 1);
+    sliced_add2_rmsnorm_vec8_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(hidden),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_a),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_b),
+        reinterpret_cast<const __nv_bfloat16*>(weight),
+        reinterpret_cast<__nv_bfloat16*>(out),
+        m, m_stride, h, h_slice, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int chug_sliced_add2_inplace_vec8(
+    void* stream_ptr,
+    void* hidden,
+    const void* sliced_a,
+    const void* sliced_b,
+    int m,
+    int m_stride,
+    int h,
+    int h_slice
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = (h >= 2048) ? 512 : 256;
+    dim3 grid(m, 1, 1);
+    dim3 block(threads, 1, 1);
+    sliced_add2_inplace_vec8_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(hidden),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_a),
+        reinterpret_cast<const __nv_bfloat16*>(sliced_b),
+        m, m_stride, h, h_slice
+    );
+    return (int)cudaGetLastError();
+}
+
+} // extern "C"
 #include "boundary.cuh"
+#include "tp4.cuh"
+#include "decode.cuh"
+
+// The peer owns the higher token ids. The same tie break as argmax_rows
+// selects the lower id. The caller holds the peer scores until the next step.
+__global__ void merge_vocab_kernel(float *scores, unsigned *ids, const float *peer_scores,
+                                   const unsigned *peer_ids, unsigned count) {
+    unsigned i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < count && peer_scores[i] > scores[i]) {
+        scores[i] = peer_scores[i];
+        ids[i] = peer_ids[i];
+    }
+}
+extern "C" int chug_merge_vocab(cudaStream_t stream, float *scores, unsigned *ids,
+                               const float *peer_scores, const unsigned *peer_ids, unsigned count) {
+    if (!count) return cudaSuccess;
+    merge_vocab_kernel<<<(count+127)/128,128,0,stream>>>(scores,ids,peer_scores,peer_ids,count);
+    return cudaGetLastError();
+}
