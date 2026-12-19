@@ -1,12 +1,14 @@
 # chug
 
+> **Warning:** this README was written by AI.
+
 > **Work in progress:** The main inference engine in [`src/`](src/) is still incomplete. currently using a standalone experimental Rust/CUDA prototype in [`benchmarks/rust-tp2-pp2-engine/`](benchmarks/rust-tp2-pp2-engine/) to test and benchmark different parallelism, scheduling, memory, and kernel techniques before implementing the real engine.
 
 ## Custom Rust/CUDA Prototype vs. vLLM
 
 All experiments below were run on **Qwen3-32B (BF16)** across **4× RTX A4500 20 GB** GPUs 
 
-![Qwen3-32B BF16 on 4x RTX A4500 — Custom Rust/CUDA Engine vs vLLM](benchmarks/rust-tp2-pp2-engine/qwen3-32b-tp2-pp2-vs-vllm.png)
+![Rust TP2+PP2 vs vLLM decode and prefill throughput, Qwen3-32B on 4x RTX A4500](benchmarks/rust-tp2-pp2-engine/qwen3-32b-tp2-pp2-vs-vllm.svg)
 
 * **Initial TP2+PP2 sweep** (`128 in / 128 out`, C=1..112; `128..8K` prefill): Beat vLLM TP2+PP2 on all **14/14** decode and prefill points, reaching **1,123 tok/s** decode at C=112 (+30.3% vs vLLM peak, 0 preemptions), **3,089 tok/s** 4K prefill, and **57.9 ms** single-stream TPOT (88.4% of the 640 GB/s GDDR6 roofline) with exact 8/8 greedy parity.
 * **Extended high-concurrency sweep** ([`comparison/summary.csv`](benchmarks/rust-tp2-pp2-engine/comparison/summary.csv)): Reached **1,533 tok/s at C=240** vs vLLM's 1,022 tok/s (+50.0% as vLLM hit KV capacity pressure). *(Note: Rust ran in-process while vLLM served localhost HTTP.)*

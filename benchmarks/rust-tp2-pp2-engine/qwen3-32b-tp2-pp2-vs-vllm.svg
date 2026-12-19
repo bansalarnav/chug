@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1000" height="440" fill="#ffffff"/>
+<text x="26.0" y="42.0" font-size="15" fill="#191919" text-anchor="start" font-weight="600">Decode throughput</text>
+<text x="26.0" y="60.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">128 in / 128 out, aggregate output tok/s</text>
+<line x1="70" x2="460" y1="360.0" y2="360.0" stroke="#bdbdbd" stroke-width="1"/>
+<text x="62.0" y="364.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<line x1="70" x2="460" y1="316.7" y2="316.7" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="320.7" font-size="11" fill="#666666" text-anchor="end" font-weight="400">200</text>
+<line x1="70" x2="460" y1="273.3" y2="273.3" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="277.3" font-size="11" fill="#666666" text-anchor="end" font-weight="400">400</text>
+<line x1="70" x2="460" y1="230.0" y2="230.0" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="234.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400">600</text>
+<line x1="70" x2="460" y1="186.7" y2="186.7" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="190.7" font-size="11" fill="#666666" text-anchor="end" font-weight="400">800</text>
+<line x1="70" x2="460" y1="143.3" y2="143.3" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="147.3" font-size="11" fill="#666666" text-anchor="end" font-weight="400">1,000</text>
+<line x1="70" x2="460" y1="100.0" y2="100.0" stroke="#ebebeb" stroke-width="1"/>
+<text x="62.0" y="104.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400">1,200</text>
+<text x="265.0" y="398.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">concurrent requests</text>
+<text x="70.0" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">1</text>
+<text x="122.7" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">16</text>
+<text x="178.9" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">32</text>
+<text x="235.1" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">48</text>
+<text x="291.4" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">64</text>
+<text x="347.6" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">80</text>
+<text x="403.8" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">96</text>
+<text x="460.0" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">112</text>
+<line x1="70" x2="88" y1="80" y2="80" stroke="#257de0" stroke-width="2.5"/>
+<text x="94.0" y="84.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">Rust TP2+PP2</text>
+<line x1="202.4" x2="220.4" y1="80" y2="80" stroke="#f47230" stroke-width="2.5"/>
+<text x="226.4" y="84.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">vLLM TP2+PP2</text>
+<line x1="334.8" x2="352.8" y1="80" y2="80" stroke="#00a888" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="358.8" y="84.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">vLLM TP4</text>
+<polyline points="70.0,353.9 122.7,286.5 178.9,245.0 235.1,212.1 291.4,214.7 347.6,233.6 403.8,233.2" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 4"/>
+<circle cx="70.0" cy="353.9" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="122.7" cy="286.5" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="178.9" cy="245.0" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="235.1" cy="212.1" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="291.4" cy="214.7" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="347.6" cy="233.6" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<circle cx="403.8" cy="233.2" r="3.5" fill="#00a888" stroke="#fff" stroke-width="1.5"/>
+<polyline points="70.0,356.4 122.7,310.9 178.9,269.7 235.1,235.0 291.4,201.5 347.6,173.2 403.8,185.2" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="356.4" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="122.7" cy="310.9" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="178.9" cy="269.7" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="235.1" cy="235.0" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="291.4" cy="201.5" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="347.6" cy="173.2" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="403.8" cy="185.2" r="3.5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<polyline points="70.0,356.3 122.7,308.3 178.9,264.9 235.1,230.9 291.4,194.6 347.6,164.7 403.8,140.1 460.0,116.6" fill="none" stroke="#257de0" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="356.3" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="122.7" cy="308.3" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="178.9" cy="264.9" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="235.1" cy="230.9" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="291.4" cy="194.6" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="347.6" cy="164.7" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="403.8" cy="140.1" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="460.0" cy="116.6" r="3.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<text x="454.0" y="106.6" font-size="12" fill="#191919" text-anchor="end" font-weight="600">1,123</text>
+<text x="403.8" y="205.2" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">24 preemptions</text>
+<text x="403.8" y="253.2" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">114 preemptions</text>
+<text x="536.0" y="42.0" font-size="15" fill="#191919" text-anchor="start" font-weight="600">Single-request prefill</text>
+<text x="536.0" y="60.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">prompt tok/s, measured to first token</text>
+<line x1="580" x2="970" y1="360.0" y2="360.0" stroke="#bdbdbd" stroke-width="1"/>
+<text x="572.0" y="364.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<line x1="580" x2="970" y1="322.9" y2="322.9" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="326.9" font-size="11" fill="#666666" text-anchor="end" font-weight="400">500</text>
+<line x1="580" x2="970" y1="285.7" y2="285.7" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="289.7" font-size="11" fill="#666666" text-anchor="end" font-weight="400">1,000</text>
+<line x1="580" x2="970" y1="248.6" y2="248.6" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="252.6" font-size="11" fill="#666666" text-anchor="end" font-weight="400">1,500</text>
+<line x1="580" x2="970" y1="211.4" y2="211.4" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="215.4" font-size="11" fill="#666666" text-anchor="end" font-weight="400">2,000</text>
+<line x1="580" x2="970" y1="174.3" y2="174.3" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="178.3" font-size="11" fill="#666666" text-anchor="end" font-weight="400">2,500</text>
+<line x1="580" x2="970" y1="137.1" y2="137.1" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="141.1" font-size="11" fill="#666666" text-anchor="end" font-weight="400">3,000</text>
+<line x1="580" x2="970" y1="100.0" y2="100.0" stroke="#ebebeb" stroke-width="1"/>
+<text x="572.0" y="104.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400">3,500</text>
+<text x="775.0" y="398.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">prompt length (tokens)</text>
+<line x1="580" x2="598" y1="80" y2="80" stroke="#f47230" stroke-width="2.5"/>
+<text x="604.0" y="84.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">vLLM TP2+PP2</text>
+<line x1="712.4" x2="730.4" y1="80" y2="80" stroke="#257de0" stroke-width="2.5"/>
+<text x="736.4" y="84.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">Rust TP2+PP2</text>
+<path d="M589.5,360 V254.3 Q589.5,251.3 592.5,251.3 H608.5 Q611.5,251.3 611.5,254.3 V360 Z" fill="#f47230"/>
+<path d="M613.5,360 V246.1 Q613.5,243.1 616.5,243.1 H632.5 Q635.5,243.1 635.5,246.1 V360 Z" fill="#257de0"/>
+<text x="612.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">128</text>
+<text x="612.5" y="236.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+8%</text>
+<path d="M654.5,360 V214.9 Q654.5,211.9 657.5,211.9 H673.5 Q676.5,211.9 676.5,214.9 V360 Z" fill="#f47230"/>
+<path d="M678.5,360 V186.0 Q678.5,183.0 681.5,183.0 H697.5 Q700.5,183.0 700.5,186.0 V360 Z" fill="#257de0"/>
+<text x="677.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">512</text>
+<text x="677.5" y="176.0" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+19%</text>
+<path d="M719.5,360 V208.3 Q719.5,205.3 722.5,205.3 H738.5 Q741.5,205.3 741.5,208.3 V360 Z" fill="#f47230"/>
+<path d="M743.5,360 V156.3 Q743.5,153.3 746.5,153.3 H762.5 Q765.5,153.3 765.5,156.3 V360 Z" fill="#257de0"/>
+<text x="742.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">1K</text>
+<text x="742.5" y="146.3" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+34%</text>
+<path d="M784.5,360 V208.6 Q784.5,205.6 787.5,205.6 H803.5 Q806.5,205.6 806.5,208.6 V360 Z" fill="#f47230"/>
+<path d="M808.5,360 V143.3 Q808.5,140.3 811.5,140.3 H827.5 Q830.5,140.3 830.5,143.3 V360 Z" fill="#257de0"/>
+<text x="807.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">2K</text>
+<text x="807.5" y="133.3" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+42%</text>
+<path d="M849.5,360 V168.2 Q849.5,165.2 852.5,165.2 H868.5 Q871.5,165.2 871.5,168.2 V360 Z" fill="#f47230"/>
+<path d="M873.5,360 V133.5 Q873.5,130.5 876.5,130.5 H892.5 Q895.5,130.5 895.5,133.5 V360 Z" fill="#257de0"/>
+<text x="872.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">4K</text>
+<text x="872.5" y="123.5" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+18%</text>
+<path d="M914.5,360 V149.1 Q914.5,146.1 917.5,146.1 H933.5 Q936.5,146.1 936.5,149.1 V360 Z" fill="#f47230"/>
+<path d="M938.5,360 V143.5 Q938.5,140.5 941.5,140.5 H957.5 Q960.5,140.5 960.5,143.5 V360 Z" fill="#257de0"/>
+<text x="937.5" y="378.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="400">8K</text>
+<text x="937.5" y="133.5" font-size="11" fill="#191919" text-anchor="middle" font-weight="400">+3%</text>
+<text x="26.0" y="425.0" font-size="11" fill="#666666" text-anchor="start" font-weight="400">Qwen3-32B BF16 on 4x RTX A4500. Rust TP2+PP2 runs in-process; vLLM serves over localhost HTTP. vLLM points shown up to C=96.</text>
+</svg>
